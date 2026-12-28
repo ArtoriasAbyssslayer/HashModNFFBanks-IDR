@@ -1,4 +1,5 @@
 import os
+import cv2
 import torch
 import numpy as np
 
@@ -10,7 +11,8 @@ class SceneDataset(torch.utils.data.Dataset):
 
     With a scan_id the scene is data/<data_dir>/scan<scan_id>. With scan_id=None, data_dir is
     the scene folder itself and may be anywhere on disk. The resolution is read from the
-    images; img_res from the config is only a cross-check.
+    images; img_res from the config is only a cross-check. Images whose longer side exceeds
+    max_side are scaled down to it, together with their masks and camera intrinsics.
     """
 
     def __init__(self,
@@ -18,7 +20,8 @@ class SceneDataset(torch.utils.data.Dataset):
                  data_dir,
                  img_res=None,
                  scan_id=0,
-                 cam_file=None
+                 cam_file=None,
+                 max_side=None
                  ):
 
         self.instance_dir = os.path.join(utils.PROJECT_ROOT, 'data', data_dir)
@@ -58,17 +61,21 @@ class SceneDataset(torch.utils.data.Dataset):
             self.pose_all.append(torch.from_numpy(pose).float())
 
         self.rgb_images = []
+        scaled_res = None
         for path in image_paths:
             rgb = rend_util.load_rgb(path)
             if not self.rgb_images:
                 self.img_res = list(rgb.shape[1:])
+                if max_side and max(self.img_res) > max_side:
+                    scaled_res = [max(1, round(side * max_side / max(self.img_res))) for side in self.img_res]
             elif list(rgb.shape[1:]) != self.img_res:
                 raise ValueError('All images must share one size: {0} is {1}, expected {2}'.format(
                     path, list(rgb.shape[1:]), self.img_res))
+            if scaled_res:
+                rgb = cv2.resize(rgb.transpose(1, 2, 0), scaled_res[::-1], interpolation=cv2.INTER_AREA).transpose(2, 0, 1)
             rgb = rgb.reshape(3, -1).transpose(1, 0)
             self.rgb_images.append(torch.from_numpy(rgb).float())
 
-        self.total_pixels = self.img_res[0] * self.img_res[1]
         if img_res is not None and list(img_res) != self.img_res:
             print('Using image size {0} from the files, not {1} from the config'.format(self.img_res, list(img_res)))
 
@@ -78,8 +85,20 @@ class SceneDataset(torch.utils.data.Dataset):
             if list(object_mask.shape) != self.img_res:
                 raise ValueError('Mask {0} is {1}, but the images are {2}'.format(
                     path, list(object_mask.shape), self.img_res))
+            if scaled_res:
+                object_mask = cv2.resize(object_mask.astype(np.uint8), scaled_res[::-1], interpolation=cv2.INTER_NEAREST) > 0
             object_mask = object_mask.reshape(-1)
             self.object_masks.append(torch.from_numpy(object_mask).bool())
+
+        if scaled_res:
+            # Pixel coordinates are pixel centres: x' + 0.5 = scale * (x + 0.5)
+            sy, sx = scaled_res[0] / self.img_res[0], scaled_res[1] / self.img_res[1]
+            to_scaled = torch.eye(4)
+            to_scaled[0, 0], to_scaled[0, 2] = sx, 0.5 * sx - 0.5
+            to_scaled[1, 1], to_scaled[1, 2] = sy, 0.5 * sy - 0.5
+            self.intrinsics_all = [to_scaled @ K for K in self.intrinsics_all]
+            self.img_res = scaled_res
+        self.total_pixels = self.img_res[0] * self.img_res[1]
 
     def __len__(self):
         return self.n_images

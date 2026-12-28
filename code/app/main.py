@@ -1,0 +1,231 @@
+"""The app window. Start with: python code/app/main.py [scene folder]"""
+import argparse
+import os
+import shutil
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import numpy as np
+from imgui_bundle import hello_imgui, imgui, immapp, implot
+from imgui_bundle import portable_file_dialogs as pfd
+from PIL import Image
+
+from app.session import METHODS, QUALITY, TrainingSession, check_scene
+from app.viewer import MeshViewer, make_texture
+from utils.device import CPU, detect_gpus
+
+RED = imgui.ImVec4(0.95, 0.45, 0.40, 1.0)
+GREEN = imgui.ImVec4(0.45, 0.80, 0.50, 1.0)
+THUMBNAILS = 12
+
+
+class Picture:
+    """An image file shown as a texture, reloaded when the path changes."""
+
+    def __init__(self, max_side=None):
+        self.path, self.texture, self.size, self.max_side = None, None, (1, 1), max_side
+
+    def show(self, path, width, height):
+        if path != self.path:
+            image = Image.open(path).convert("RGB")
+            if self.max_side:
+                image.thumbnail((self.max_side, self.max_side))
+            if self.texture:
+                from OpenGL import GL
+                GL.glDeleteTextures(1, [self.texture])
+            self.path, self.size, self.texture = path, image.size, make_texture(np.asarray(image))
+        scale = min(width / self.size[0], height / self.size[1])
+        imgui.image(imgui.ImTextureRef(self.texture), imgui.ImVec2(self.size[0] * scale, self.size[1] * scale))
+
+
+class App:
+    def __init__(self, scene=""):
+        self.hardware = detect_gpus() + [CPU]
+        self.hardware_index = 0  # best first
+        self.methods, self.method = list(METHODS), 0
+        self.qualities, self.quality = list(QUALITY), 0
+        self.session = None
+        self.viewer = MeshViewer()
+        self.shown_mesh = None
+        self.render = Picture()
+        self.dialog = self.save_dialog = None
+        self.notice = ""
+        self.open_scene(scene)
+
+    def open_scene(self, folder):
+        self.scene = folder
+        self.images, self.problems = check_scene(folder)
+        self.thumbnails = [(path, Picture(max_side=160)) for path in self.images[:THUMBNAILS]]
+
+    # --- panels
+
+    def scene_panel(self):
+        busy = bool(self.session and self.session.active)
+        imgui.begin_disabled(busy)
+        if imgui.button("Open scene folder...") and not self.dialog:
+            self.dialog = pfd.select_folder("Scene folder with image, mask and cameras.npz")
+        imgui.end_disabled()
+        if self.dialog and self.dialog.ready():
+            if self.dialog.result():
+                self.open_scene(self.dialog.result())
+            self.dialog = None
+        if self.scene:
+            imgui.text_wrapped(self.scene)
+        for problem in self.problems:
+            imgui.push_style_color(imgui.Col_.text, RED)
+            imgui.text_wrapped(problem)
+            imgui.pop_style_color()
+        if self.images:
+            imgui.text(f"{len(self.images)} images")
+            size = hello_imgui.em_size(5)
+            for index, (path, picture) in enumerate(self.thumbnails):
+                if index % 3:
+                    imgui.same_line()
+                picture.show(path, size, size)
+
+    def settings_panel(self):
+        busy = bool(self.session and self.session.active)
+        imgui.begin_disabled(busy)
+        imgui.text("Hardware")
+        imgui.set_next_item_width(-1)
+        _, self.hardware_index = imgui.combo("##hardware", self.hardware_index, [
+            h.name + (f" ({h.memory_gb:.0f} GB)" if h.memory_gb else "") for h in self.hardware])
+        imgui.text("Method")
+        imgui.set_next_item_width(-1)
+        _, self.method = imgui.combo("##method", self.method, self.methods)
+        imgui.text("Quality")
+        imgui.set_next_item_width(-1)
+        _, self.quality = imgui.combo("##quality", self.quality, self.qualities)
+        preset = QUALITY[self.qualities[self.quality]]
+        imgui.text_disabled(f"Images up to {preset['max_side']} px, {preset['epochs']} epochs")
+        imgui.end_disabled()
+
+        imgui.spacing()
+        wide = imgui.ImVec2(-1, hello_imgui.em_size(2.2))
+        if busy:
+            imgui.begin_disabled(self.session.state == "stopping")
+            if imgui.button("Stopping..." if self.session.state == "stopping" else "Stop and save", wide):
+                self.session.stop()
+            imgui.end_disabled()
+        else:
+            imgui.begin_disabled(bool(self.problems))
+            if imgui.button("Start training", wide):
+                self.start()
+            imgui.end_disabled()
+
+    def start(self, **options):
+        device = self.hardware[self.hardware_index].device
+        self.viewer.clear()
+        self.shown_mesh, self.notice = None, ""
+        self.session = TrainingSession(self.scene, self.methods[self.method], self.qualities[self.quality],
+                                       gpu="cpu" if device.type == "cpu" else str(device.index), **options)
+
+    def progress_panel(self):
+        session = self.session
+        if not session:
+            imgui.text_disabled("Not started.")
+            return
+        if session.state == "failed":
+            imgui.push_style_color(imgui.Col_.text, RED)
+            imgui.text_wrapped("Training failed: " + session.error)
+            imgui.pop_style_color()
+        elif session.progress is None:
+            imgui.text("Loading images and starting up...")
+        if session.progress:
+            p = session.progress
+            done = (p["epoch"] + (p["step"] + 1) / p["n_steps"]) / (p["n_epochs"] + 1)
+            imgui.progress_bar(done, imgui.ImVec2(-1, 0), f"Epoch {p['epoch']} of {p['n_epochs']}")
+            imgui.text(f"{session.state.capitalize()}   loss {p['loss']:.3f}   colour {p['rgb_loss']:.3f}   mask {p['mask_loss']:.4f}")
+        if session.hardware:
+            imgui.text_disabled(session.hardware)
+        if len(session.history) > 1 and implot.begin_plot("##loss", imgui.ImVec2(-1, -1)):
+            implot.setup_axes("Step", "Loss", implot.AxisFlags_.auto_fit, implot.AxisFlags_.auto_fit)
+            implot.setup_axis_scale(implot.ImAxis_.y1, implot.Scale_.log10)
+            stride = len(session.history) // 2000 + 1  # enough points for any screen
+            values = np.maximum(np.array(session.history[::stride], dtype=np.float64), 1e-6)
+            implot.plot_line("Loss", np.arange(len(values), dtype=np.float64) * stride, values)
+            implot.end_plot()
+
+    def view_panel(self):
+        session = self.session
+        if session and session.mesh and session.mesh != self.shown_mesh:
+            self.viewer.load(session.mesh)
+            self.shown_mesh = session.mesh
+        if not self.viewer.count:
+            imgui.text_disabled("The surface appears here once training has found one.")
+            return
+        imgui.begin_disabled(self.save_dialog is not None)
+        if imgui.button("Export mesh..."):
+            self.save_dialog = pfd.save_file("Export mesh", "mesh.ply", ["PLY mesh", "*.ply"])
+        imgui.end_disabled()
+        if self.save_dialog and self.save_dialog.ready():
+            target = self.save_dialog.result()
+            if target:
+                shutil.copyfile(self.shown_mesh, target)
+                self.notice = "Saved " + target
+            self.save_dialog = None
+        imgui.same_line()
+        imgui.text_disabled(self.notice or "Drag to rotate, scroll to zoom")
+        area = imgui.get_content_region_avail()
+        texture = self.viewer.render(area.x, area.y)
+        # OpenGL textures start at the bottom
+        imgui.image(imgui.ImTextureRef(texture), area, imgui.ImVec2(0, 1), imgui.ImVec2(1, 0))
+        if imgui.is_item_hovered():
+            io = imgui.get_io()
+            if imgui.is_mouse_dragging(imgui.MouseButton_.left):
+                self.viewer.drag(io.mouse_delta.x, io.mouse_delta.y)
+            if io.mouse_wheel:
+                self.viewer.scroll(io.mouse_wheel)
+
+    def render_panel(self):
+        if not (self.session and self.session.preview):
+            imgui.text_disabled("A render from the first camera appears here during training.")
+            return
+        area = imgui.get_content_region_avail()
+        width = area.x / 2 - hello_imgui.em_size(0.5)
+        self.thumbnail_large.show(self.images[0], width, area.y)
+        imgui.same_line()
+        self.render.show(self.session.preview, width, area.y)
+
+    def before_frame(self):
+        if self.session:
+            self.session.poll()
+
+    def close(self):
+        if self.session and self.session.active:
+            self.session.close()
+
+    def params(self):
+        self.thumbnail_large = Picture(max_side=800)
+        params = hello_imgui.RunnerParams()
+        params.app_window_params.window_title = "HashMod NFFB: photos to 3D"
+        params.app_window_params.window_geometry.size = (1280, 800)
+        params.imgui_window_params.default_imgui_window_type = hello_imgui.DefaultImGuiWindowType.provide_full_screen_dock_space
+        params.ini_filename = "hashmod_app.ini"
+        params.ini_folder_type = hello_imgui.IniFolderType.app_user_config_folder
+        params.fps_idling.fps_idle = 10  # training news arrives without mouse input
+        split = hello_imgui.DockingSplit
+        params.docking_params.docking_splits = [
+            split("MainDockSpace", "Left", imgui.Dir.left, 0.26),
+            split("Left", "LeftBottom", imgui.Dir.down, 0.45),
+            split("MainDockSpace", "Bottom", imgui.Dir.down, 0.38),
+            split("Bottom", "BottomRight", imgui.Dir.right, 0.5)]
+        params.docking_params.dockable_windows = [
+            hello_imgui.DockableWindow("Scene", "Left", self.scene_panel),
+            hello_imgui.DockableWindow("Training", "LeftBottom", self.settings_panel),
+            hello_imgui.DockableWindow("3D view", "MainDockSpace", self.view_panel),
+            hello_imgui.DockableWindow("Progress", "Bottom", self.progress_panel),
+            hello_imgui.DockableWindow("Photo and render", "BottomRight", self.render_panel)]
+        params.callbacks.pre_new_frame = self.before_frame
+        params.callbacks.before_exit = self.close
+        return params
+
+    def run(self):
+        immapp.run(self.params(), immapp.AddOnsParams(with_implot=True))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("scene", nargs="?", default="", help="Scene folder to open")
+    App(parser.parse_args().scene).run()

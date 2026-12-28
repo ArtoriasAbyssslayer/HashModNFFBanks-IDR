@@ -19,3 +19,7 @@ lpips
 torchmetrics
 # tests
 pytest
+
+# app window
+imgui-bundle>=1.92
+PyOpenGL

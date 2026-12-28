@@ -49,6 +49,14 @@ pytest code/tests
 Training picks the best working GPU and falls back to the CPU. Use `--gpu cpu` or `--gpu 0` to choose one yourself.
 To train on a scene folder anywhere on disk (with `image/`, `mask/` and `cameras.npz`), pass `--data_dir PATH` instead of `--scan_id`.
 
+#### App window
+```
+python code/app/main.py
+```
+Open a scene folder, press Start training, and watch the loss, a render and the 3D surface update. The mesh can be exported as PLY.
+The folder must already contain `image/`, `mask/` and `cameras.npz`; images are scaled automatically.
+Runs are saved in `exps/app`.
+
 These encoders run on all hardware: `FFB`, `StyleModNFFB`, `HashGrid`, `FourierFeatures`, `NerfPos`.
 These need an NVIDIA GPU and their CUDA extensions: `HashGridTcnn`, `FFBTcnn`, `HashGridCUDA`, `PermutohedralEncoder`.
 

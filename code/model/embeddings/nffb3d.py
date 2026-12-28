@@ -160,7 +160,7 @@ class FourierFilterBanks(nn.Module):
         """ Grid Fourier Encoding """
         
         for layer in range(0,self.n_nffb_layers-1):
-            ff_lin = getattr(self,'ff_lin' + str(layer)).to(x.device)
+            ff_lin = getattr(self,'ff_lin' + str(layer))
             x = ff_lin(x)
             x = self.lin_activation(x)     
             if layer > 0:
@@ -173,12 +173,12 @@ class FourierFilterBanks(nn.Module):
               
                 if self.has_out:
                     # For Extended High Frequency MLP Layers # 
-                    out_layer = getattr(self,"out_lin" + str(layer-1)).to(embed_Feat.device)
+                    out_layer = getattr(self,"out_lin" + str(layer-1))
                     x_high = out_layer(embed_Feat)
                     x_high = self.out_activation(x_high)
                     x_out = x_out + x_high
                 else:
-                    lin_out = self.out_layer.to(x.device)
+                    lin_out = self.out_layer
                     embed_Feat = lin_out(embed_Feat)
                     features_list.append(embed_Feat)
 
