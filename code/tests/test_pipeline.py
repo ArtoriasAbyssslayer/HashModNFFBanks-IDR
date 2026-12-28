@@ -3,12 +3,14 @@
 Pipeline tests run on the CPU and, when one works, on the GPU.
 """
 import os
+import shutil
 import sys
 
 import imageio.v2 as imageio
 import numpy as np
 import pytest
 import torch
+from pyhocon import ConfigFactory
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.dirname(HERE), HERE]
@@ -16,6 +18,8 @@ sys.path[:0] = [os.path.dirname(HERE), HERE]
 import synthetic
 from datasets.scene_dataset import SceneDataset
 from model.custom_embedder_decoder import NVIDIA_EMBEDDERS, Custom_Embedding_Network
+from model.embeddings.hashGridEmbedding import _HashGridMLP
+from model.implicit_differentiable_renderer import IDRNetwork
 from model.metrics import chamfer_distance
 from training.idr_train import IDRTrainRunner
 from utils import device as hw
@@ -132,6 +136,30 @@ def test_images_with_alpha_load(tmp_path):
     assert torch.equal(plain, SceneDataset(False, str(tmp_path), scan_id=None).rgb_images[0])
 
 
+@pytest.mark.parametrize("max_side", [None, 32])
+def test_images_cropped_to_different_sizes(scene, tmp_path, max_side):
+    """Cropping the right and bottom moves no pixel, so every sampled ray and colour must still exist in the full scene."""
+    shutil.copytree(scene, tmp_path / "scene")
+    for i, (height, width) in enumerate([(48, 60), (44, 64), (40, 52)]):
+        for folder in ("image", "mask"):
+            path = sorted((tmp_path / "scene" / folder).iterdir())[i]
+            imageio.imwrite(path, imageio.imread(path)[:height, :width])
+    full = SceneDataset(False, scene, scan_id=None, max_side=max_side)
+    cropped = SceneDataset(False, str(tmp_path / "scene"), scan_id=None, max_side=max_side)
+    assert cropped.img_res == full.img_res and len(set(map(tuple, cropped.image_sizes))) == 4
+    cropped.change_sampling_idx(500)
+    for i in range(3):
+        _, sample, truth = cropped[i]
+        height, width = cropped.image_sizes[i]
+        u, v = sample["uv"].long().T
+        assert u.max() < width and v.max() < height
+        assert torch.allclose(cropped.intrinsics_all[i], full.intrinsics_all[i], atol=0.02 * full.intrinsics_all[i].max())
+        if max_side is None:
+            pixels = v * full.img_res[1] + u
+            assert torch.equal(truth["rgb"], full.rgb_images[i][pixels])
+            assert torch.equal(sample["object_mask"], full.object_masks[i][pixels])
+
+
 def test_missing_mask_is_reported(tmp_path):
     synthetic.write_scene(str(tmp_path), n_views=3)
     (tmp_path / "mask" / "001.png").unlink()
@@ -140,6 +168,50 @@ def test_missing_mask_is_reported(tmp_path):
 
 
 # --- encoders, mesh, metrics
+
+def test_hash_interpolation_is_opt_in():
+    conf = ConfigFactory.parse_string(open(CONF).read().replace("embed_type = NerfPos\n        log2", "embed_type = HashGrid\n        log2"))
+    grids = lambda: [m for m in IDRNetwork(conf.get_config("model")).modules() if isinstance(m, _HashGridMLP)]
+    assert grids() and not any(grid.interpolate for grid in grids())
+    conf.put("model.hash_interpolation", True)
+    assert all(grid.interpolate for grid in grids())
+
+
+@pytest.mark.parametrize("embed_type", ["FFB", "StyleModNFFB"])
+def test_corrected_nffb(embed_type):
+    text = open(CONF).read().replace("embed_type = NerfPos\n        log2", f"embed_type = {embed_type}\n        log2")
+    conf = ConfigFactory.parse_string(text)
+    conf.put("model.implicit_network.multires", 6)
+    conf.put("model.hash_interpolation", True)
+    assert not IDRNetwork(conf.get_config("model")).implicit_network.embed_model.embedder_obj.corrected
+    conf.put("model.nffb_corrected", True)
+    torch.manual_seed(0)
+    network = IDRNetwork(conf.get_config("model")).implicit_network
+    # starts as a surface around the origin: inside at the centre, outside further away
+    directions = torch.nn.functional.normalize(torch.randn(200, 3), dim=1)
+    assert network(torch.zeros(1, 3))[0, 0] < 0
+    outside = network(0.95 * directions)[:, 0]
+    assert outside.mean() > 0.3 and (outside > 0).float().mean() > 0.95
+    # every hash grid level and the style attention are trained
+    encoder = network.embed_model.embedder_obj
+    encoder(torch.rand(500, 3) - 0.5).square().sum().backward()
+    unused = [name for name, p in encoder.named_parameters() if p.grad is None or p.grad.abs().sum() == 0]
+    assert not unused
+
+
+def test_hash_interpolation_is_continuous_with_gradient():
+    grid = _HashGridMLP(3, 2, 512, 8)
+    torch.nn.init.normal_(grid.embedding.weight)
+    for sign in (1, -1):  # points on both sides of a cell face
+        face = sign * torch.tensor([[0.25, 0.31, 0.47]])
+        step = torch.tensor([[1e-5, 0.0, 0.0]])
+        assert not torch.allclose(grid(face - step), grid(face + step), atol=1e-2)
+        grid.interpolate = True
+        assert torch.allclose(grid(face - step), grid(face + step), atol=1e-2)
+        x = face.clone().requires_grad_(True)
+        grid(x + 0.01).sum().backward()
+        assert x.grad.abs().sum() > 0
+        grid.interpolate = False
 
 def test_nvidia_only_encoder_names_an_alternative(monkeypatch):
     monkeypatch.setitem(NVIDIA_EMBEDDERS, "HashGridTcnn", ("missing_cuda_package", "X", "hashGridEncoderTcnn", "HashGrid"))

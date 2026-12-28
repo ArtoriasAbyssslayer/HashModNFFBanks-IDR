@@ -37,7 +37,7 @@ class Custom_Embedding_Network(nn.Module):
         * HashGrid parameters are initialized based on Nvidia's implementation of HashGrid Encoding (Neural Graphics Primitives)
         * The neural fourier filter banks models are initialized with the hashgrid parameters and the positional encoding parameters
     """
-    def __init__(self,input_dims,network_dims,embed_type, multires,log2_max_hash_size,max_points_per_entry,base_resolution,desired_resolution,bound):
+    def __init__(self,input_dims,network_dims,embed_type, multires,log2_max_hash_size,max_points_per_entry,base_resolution,desired_resolution,bound,nffb_corrected=False):
         super(Custom_Embedding_Network, self).__init__()
         embed_kwargs = {
             'MultiResHashEncoderCUDA':{
@@ -185,6 +185,8 @@ class Custom_Embedding_Network(nn.Module):
         else:
             raise ValueError(f"Unknown embed_type '{embed_type}'. Choose from {sorted([*embed_models, *NVIDIA_EMBEDDERS])}")
         selected_kwargs = embed_kwargs[model_key]
+        if EmbedderClass is FourierFilterBanks:
+            selected_kwargs['corrected'] = nffb_corrected
         self.embedder_obj = EmbedderClass(**selected_kwargs)
         self.embeddings_dim = self.embedder_obj.embeddings_dim
     # Apply Embedding to the Input

@@ -56,6 +56,7 @@ class _HashGridMLP(nn.Module):
         self.n_features = n_features
         self.hashmap_size = hashmap_size
         self.resolution = resolution
+        self.interpolate = False  # set by IDRNetwork from model.hash_interpolation
         
         # you can add more primes for supporting more dimensions
         assert self.dim <= len(HASH_PRIMES), \
@@ -80,8 +81,14 @@ class _HashGridMLP(nn.Module):
         # x: (b..., dim), torch.float32, range: [0, 1]
         bdims = len(x.shape[:-1])
         x = x * self.resolution
-        xi = x.long()
-        xf = x - x.float()
+        if self.interpolate:
+            xi = torch.floor(x).long()
+            xf = x - xi
+        else:
+            # Thesis behaviour: xf is always 0, so every point takes its cell corner's value
+            # unblended and no gradient reaches x. Published results depend on it.
+            xi = x.long()
+            xf = torch.zeros_like(x)
         # to match the input batch shape unsqueeze 
         xi = xi.unsqueeze(dim=-2) # (b..., 1, dim)
         xf = xf.unsqueeze(dim=-2) # (b..., 1, dim)

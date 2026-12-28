@@ -12,7 +12,8 @@ class SceneDataset(torch.utils.data.Dataset):
     With a scan_id the scene is data/<data_dir>/scan<scan_id>. With scan_id=None, data_dir is
     the scene folder itself and may be anywhere on disk. The resolution is read from the
     images; img_res from the config is only a cross-check. Images whose longer side exceeds
-    max_side are scaled down to it, together with their masks and camera intrinsics.
+    max_side are scaled down to it, together with their masks and camera intrinsics. Images may
+    differ in size, for example when each was cropped around the object.
     """
 
     def __init__(self,
@@ -60,44 +61,42 @@ class SceneDataset(torch.utils.data.Dataset):
             self.intrinsics_all.append(torch.from_numpy(intrinsics).float())
             self.pose_all.append(torch.from_numpy(pose).float())
 
-        self.rgb_images = []
-        scaled_res = None
-        for path in image_paths:
-            rgb = rend_util.load_rgb(path)
-            if not self.rgb_images:
-                self.img_res = list(rgb.shape[1:])
-                if max_side and max(self.img_res) > max_side:
-                    scaled_res = [max(1, round(side * max_side / max(self.img_res))) for side in self.img_res]
-            elif list(rgb.shape[1:]) != self.img_res:
-                raise ValueError('All images must share one size: {0} is {1}, expected {2}'.format(
-                    path, list(rgb.shape[1:]), self.img_res))
-            if scaled_res:
-                rgb = cv2.resize(rgb.transpose(1, 2, 0), scaled_res[::-1], interpolation=cv2.INTER_AREA).transpose(2, 0, 1)
-            rgb = rgb.reshape(3, -1).transpose(1, 0)
-            self.rgb_images.append(torch.from_numpy(rgb).float())
+        images = [rend_util.load_rgb(path) for path in image_paths]
+        masks = [rend_util.load_mask(path) for path in mask_paths]
+        sizes = [list(image.shape[1:]) for image in images]
+        for path, mask, size in zip(mask_paths, masks, sizes):
+            if list(mask.shape) != size:
+                raise ValueError('Mask {0} is {1}, but its image is {2}'.format(path, list(mask.shape), size))
+        largest = [max(side) for side in zip(*sizes)]
+        if img_res is not None and list(img_res) != largest:
+            print('Using image size {0} from the files, not {1} from the config'.format(largest, list(img_res)))
 
-        if img_res is not None and list(img_res) != self.img_res:
-            print('Using image size {0} from the files, not {1} from the config'.format(self.img_res, list(img_res)))
+        if max_side and max(largest) > max_side:
+            for i, size in enumerate(sizes):
+                scaled = [max(1, round(side * max_side / max(largest))) for side in size]
+                images[i] = cv2.resize(images[i].transpose(1, 2, 0), scaled[::-1],
+                                       interpolation=cv2.INTER_AREA).transpose(2, 0, 1)
+                masks[i] = cv2.resize(masks[i].astype(np.uint8), scaled[::-1], interpolation=cv2.INTER_NEAREST) > 0
+                # Pixel coordinates are pixel centres: x' + 0.5 = scale * (x + 0.5)
+                sy, sx = scaled[0] / size[0], scaled[1] / size[1]
+                to_scaled = torch.eye(4)
+                to_scaled[0, 0], to_scaled[0, 2] = sx, 0.5 * sx - 0.5
+                to_scaled[1, 1], to_scaled[1, 2] = sy, 0.5 * sy - 0.5
+                self.intrinsics_all[i] = to_scaled @ self.intrinsics_all[i]
+                sizes[i] = scaled
 
-        self.object_masks = []
-        for path in mask_paths:
-            object_mask = rend_util.load_mask(path)
-            if list(object_mask.shape) != self.img_res:
-                raise ValueError('Mask {0} is {1}, but the images are {2}'.format(
-                    path, list(object_mask.shape), self.img_res))
-            if scaled_res:
-                object_mask = cv2.resize(object_mask.astype(np.uint8), scaled_res[::-1], interpolation=cv2.INTER_NEAREST) > 0
-            object_mask = object_mask.reshape(-1)
-            self.object_masks.append(torch.from_numpy(object_mask).bool())
-
-        if scaled_res:
-            # Pixel coordinates are pixel centres: x' + 0.5 = scale * (x + 0.5)
-            sy, sx = scaled_res[0] / self.img_res[0], scaled_res[1] / self.img_res[1]
-            to_scaled = torch.eye(4)
-            to_scaled[0, 0], to_scaled[0, 2] = sx, 0.5 * sx - 0.5
-            to_scaled[1, 1], to_scaled[1, 2] = sy, 0.5 * sy - 0.5
-            self.intrinsics_all = [to_scaled @ K for K in self.intrinsics_all]
-            self.img_res = scaled_res
+        # Smaller images get a white, masked-out border on the right and bottom, which leaves
+        # their pixel coordinates and cameras as they are. The border is never sampled.
+        self.img_res = [max(side) for side in zip(*sizes)]
+        self.image_sizes = sizes
+        self.rgb_images, self.object_masks = [], []
+        for image, mask, (height, width) in zip(images, masks, sizes):
+            if [height, width] != self.img_res:
+                border = ((0, self.img_res[0] - height), (0, self.img_res[1] - width))
+                image = np.pad(image, ((0, 0), *border), constant_values=1.0)
+                mask = np.pad(mask, border, constant_values=False)
+            self.rgb_images.append(torch.from_numpy(image.reshape(3, -1).transpose(1, 0)).float())
+            self.object_masks.append(torch.from_numpy(mask.reshape(-1)).bool())
         self.total_pixels = self.img_res[0] * self.img_res[1]
 
     def __len__(self):
@@ -119,9 +118,14 @@ class SceneDataset(torch.utils.data.Dataset):
         }
 
         if self.sampling_idx is not None:
-            ground_truth["rgb"] = self.rgb_images[idx][self.sampling_idx, :]
-            sample["object_mask"] = self.object_masks[idx][self.sampling_idx]
-            sample["uv"] = uv[self.sampling_idx, :]
+            chosen = self.sampling_idx
+            height, width = self.image_sizes[idx]
+            if [height, width] != self.img_res:  # move samples from the border into the image
+                rows, columns = chosen // self.img_res[1], chosen % self.img_res[1]
+                chosen = (rows % height) * self.img_res[1] + columns % width
+            ground_truth["rgb"] = self.rgb_images[idx][chosen, :]
+            sample["object_mask"] = self.object_masks[idx][chosen]
+            sample["uv"] = uv[chosen, :]
 
         if not self.train_cameras:
             sample["pose"] = self.pose_all[idx]

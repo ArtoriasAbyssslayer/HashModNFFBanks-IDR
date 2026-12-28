@@ -22,9 +22,14 @@ from model.embeddings.style_Attention.styleMod import StyleAttention,StyleModula
 
 class FourierFilterBanks(nn.Module):
 
-    def __init__(self, GridEncoderNetConfig,freq_enc_type,has_out,bound,layers_type,style_modulation=False):
+    def __init__(self, GridEncoderNetConfig,freq_enc_type,has_out,bound,layers_type,style_modulation=False,corrected=False):
         super(FourierFilterBanks, self).__init__()
         self.bound = bound
+        # False keeps the thesis behaviour. True (model.nffb_corrected) changes three things:
+        #  - the points passed on stay centred, so the decoder really starts as a sphere around the origin
+        #  - filter i gets hash grid level i, instead of a mix with the grid's Fourier features of the point
+        #  - every grid level is used, where the thesis version never reads the last two
+        self.corrected = corrected
         self.skip_in = [4]
         self.include_input = GridEncoderNetConfig['include_input']
         self.num_inputs = GridEncoderNetConfig['in_dim']
@@ -66,6 +71,9 @@ class FourierFilterBanks(nn.Module):
             nffb_lin_dims = [self.num_inputs] + [2*ff_enc_list[-1].embeddings_dim]*(self.grid_levels-1)
         else:
             nffb_lin_dims = [self.num_inputs] + [2*ff_enc_list[-1].embeddings_dim]*(self.grid_levels-1)
+        if corrected:
+            # one layer for the point, then one per grid level
+            nffb_lin_dims = [self.num_inputs] + [ff_enc_list[-1].embeddings_dim]*(self.grid_levels+1)
         self.nffb_lin_dims = nffb_lin_dims
         self.ff_enc = nn.Sequential(*ff_enc_list)
         """ The Low - Frequency MLP part """
@@ -113,7 +121,7 @@ class FourierFilterBanks(nn.Module):
             self.out_layer = nn.Linear(out_layer_width,self.nffb_lin_dims[-1])
         if self.modulationApplied:
             print("NFFB Style Modulation Applied")
-            self.StyleAttentionBlock = StyleAttention(self.num_inputs,self.feature_Vector_size)
+            self.StyleAttentionBlock = StyleAttention(self.num_inputs,self.feature_Vector_size,corrected)
         # Non StyleMod NFFB models should be retrained #
         for param in self.parameters():
             param.requires_grad = True
@@ -127,14 +135,19 @@ class FourierFilterBanks(nn.Module):
         """
 
         
+        points = input
         x = input / self.bound  # Bound the input between [-1,1]
         input = (input + self.bound) / (2 * self.bound) 
 
 
         # Compute HashGrid and split it to it's multiresolution levels
         augmented_grid_x = self.grid_enc(input)
-        grid_x = augmented_grid_x[..., x.shape[-1]:]
-        grid_x = grid_x.view(-1, self.grid_levels, 2*self.max_points_per_level)
+        if self.corrected:
+            grid_x = augmented_grid_x[..., -self.grid_levels*self.max_points_per_level:]
+            grid_x = grid_x.view(-1, self.grid_levels, self.max_points_per_level)
+        else:
+            grid_x = augmented_grid_x[..., x.shape[-1]:]
+            grid_x = grid_x.view(-1, self.grid_levels, 2*self.max_points_per_level)
         grid_x = grid_x.permute(1, 0, 2).to(input.device)
         # Embeddings_list corresponds to the indermediated outputs O1,O2,O3... in the paper #
         embeddings_list = []
@@ -182,6 +195,8 @@ class FourierFilterBanks(nn.Module):
                     embed_Feat = lin_out(embed_Feat)
                     features_list.append(embed_Feat)
 
+        if self.corrected:
+            input = points
         if self.has_out:
             x_out = x_out/(self.grid_levels)
             x = torch.cat([input,x_out],dim=-1)
