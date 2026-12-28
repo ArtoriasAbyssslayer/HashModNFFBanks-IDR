@@ -75,7 +75,8 @@ def write_conf(options, folder):
     # The NFFB methods stay as in the thesis: on scan 65 the first corrected version scored worse
     conf.put("model.hash_interpolation", options.get("hash_interpolation", not options["conf"].startswith("FFB")))
     conf.put("model.nffb_corrected", options.get("nffb_corrected", False))
-    conf.put("train.surface_points_weight", options.get("surface_points_weight", 5.0))
+    # Measured on 11 photos after 900 steps: 5 was best for positional encoding, but too strong for NFFB
+    conf.put("train.surface_points_weight", options.get("surface_points_weight", 5.0 if options["conf"] == "PosEnc" else 1.0))
     conf.put("train.expname", options["conf"])
     conf.put("dataset", ConfigFactory.from_dict({"data_dir": "", "max_side": QUALITY[options["quality"]]["max_side"]}))
     path = os.path.join(folder, "app.conf")
