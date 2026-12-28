@@ -61,6 +61,14 @@ class SceneDataset(torch.utils.data.Dataset):
             self.intrinsics_all.append(torch.from_numpy(intrinsics).float())
             self.pose_all.append(torch.from_numpy(pose).float())
 
+        # Optional: points measured on the object's surface, in world coordinates
+        self.surface_points = None
+        points_file = '{0}/points.npy'.format(self.instance_dir)
+        if os.path.exists(points_file):
+            to_unit_sphere = np.linalg.inv(camera_dict['scale_mat_0'])
+            points = np.load(points_file) @ to_unit_sphere[:3, :3].T + to_unit_sphere[:3, 3]
+            self.surface_points = torch.from_numpy(points).float()
+
         images = [rend_util.load_rgb(path) for path in image_paths]
         masks = [rend_util.load_mask(path) for path in mask_paths]
         sizes = [list(image.shape[1:]) for image in images]

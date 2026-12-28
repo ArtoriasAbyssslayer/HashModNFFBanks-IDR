@@ -98,6 +98,33 @@ def camera_matrices(reconstruction):
     return cameras
 
 
+# Where "up" points in the stored pixels (x right, y down), by EXIF orientation
+UP_IN_IMAGE = {3: (0, 1), 6: (-1, 0), 8: (1, 0)}
+
+
+def photo_up(path):
+    with Image.open(path) as photo:
+        return UP_IN_IMAGE.get(photo.getexif().get(0x0112), (0, -1))
+
+
+def upright(cameras, ups):
+    """The rotation that turns the scene so that z points up. ups holds each photo's up direction
+    in its pixels. Photos are rarely tilted sideways, so their left-right directions are all level."""
+    up, right = [], []
+    for name, (_, pose) in cameras.items():
+        x, y = ups[name]
+        up.append(np.array([x, y, 0]) @ pose[:3, :3])
+        right.append(np.array([-y, x, 0]) @ pose[:3, :3])
+    mean = np.sum(up, axis=0)
+    _, spread, axes = np.linalg.svd(np.array(right))
+    # photos taken from one side only leave the level plane undefined
+    z = axes[2] * np.sign(axes[2] @ mean) if spread[1] > 0.3 * spread[0] else mean
+    z = z / np.linalg.norm(z)
+    x = np.cross(z, np.eye(3)[np.abs(z).argmin()])
+    x = x / np.linalg.norm(x)
+    return np.stack([x, np.cross(z, x), z])
+
+
 def seen_in_masks(points, cameras, masks):
     """For each point, the share of cameras facing it whose mask contains it."""
     hits = np.zeros(len(points))
@@ -152,15 +179,19 @@ def refill_mask(image, mask, pixels):
     return mask | (cv2.resize(found, (width, height), interpolation=cv2.INTER_LINEAR) > 0.5)
 
 
+def share_in_masks(tracks, masks):
+    """For each 3D point, the share of the pixels it was matched in that lie inside their masks."""
+    return np.array([np.mean([masks[name][min(int(v), masks[name].shape[0] - 1), min(int(u), masks[name].shape[1] - 1)]
+                              for name, u, v in track]) for track in tracks])
+
+
 def agree_on_object(images, masks, cameras, points, tracks, passes=2):
     """Make the masks show the same object in every photo, for example with or without its base.
     tracks holds, for each 3D point, the photos and pixels it was matched in. A point belongs to the
     object if at least 60% of those pixels are inside their masks."""
     masks = dict(masks)
     for _ in range(passes):  # refilled masks bring in more points
-        share = np.array([np.mean([masks[name][min(int(v), masks[name].shape[0] - 1), min(int(u), masks[name].shape[1] - 1)]
-                                   for name, u, v in track]) for track in tracks])
-        on_object = points[share >= 0.6]
+        on_object = points[share_in_masks(tracks, masks) >= 0.6]
         if len(on_object) == 0:
             break
         for name, (K, pose) in cameras.items():
@@ -190,7 +221,7 @@ def object_sphere(points, cameras, masks, agreement=0.9):
     return centre, radius * MARGIN
 
 
-def write_scene(scene, images, cameras, masks, centre, radius):
+def write_scene(scene, images, cameras, masks, centre, radius, points=None):
     for folder in ("image", "mask"):
         os.makedirs(os.path.join(scene, folder), exist_ok=True)
     scale = np.diag([radius, radius, radius, 1.0])
@@ -204,6 +235,8 @@ def write_scene(scene, images, cameras, masks, centre, radius):
         K4[:3, :3] = K
         matrices[f"world_mat_{index}"] = K4 @ pose
         matrices[f"scale_mat_{index}"] = scale
+    if points is not None:
+        np.save(os.path.join(scene, "points.npy"), points)
     # last, because the app treats a scene without it as unfinished
     np.savez(os.path.join(scene, "cameras.npz"), **matrices)
 
@@ -241,12 +274,20 @@ def prepare_scene(photos, scene, masker=None, max_side=1600, report=lambda fract
     report(0.95, "Comparing the masks")
     solved = reconstruction.images
     points = np.array([point.xyz for point in reconstruction.points3D.values()])
+    turn = upright(cameras, {name: photo_up(os.path.join(photos, names[name])) for name in cameras})
+    points = points @ turn.T
+    back = np.eye(4)
+    back[:3, :3] = turn.T
+    cameras = {name: (K, pose @ back) for name, (K, pose) in cameras.items()}
     tracks = [[(solved[e.image_id].name, *solved[e.image_id].points2D[e.point2D_idx].xy) for e in point.track.elements]
               for point in reconstruction.points3D.values()]
     masks = agree_on_object(pixels, masks, cameras, points, tracks)
     report(0.97, "Measuring the object")
     centre, radius = object_sphere(points, cameras, masks)
-    write_scene(scene, images, cameras, masks, centre, radius)
+    # Well measured points on the object: training uses them as known places of the surface
+    errors = np.array([point.error for point in reconstruction.points3D.values()])
+    reliable = (share_in_masks(tracks, masks) >= 0.6) & (errors < 1.5) & np.array([len(track) >= 3 for track in tracks])
+    write_scene(scene, images, cameras, masks, centre, radius, points[reliable] if reliable.sum() >= 50 else None)
     summary = {"photos": os.path.abspath(photos), "used": len(cameras), "left_out": left_out}
     with open(os.path.join(scene, "preparation.json"), "w", encoding="utf-8") as file:
         json.dump(summary, file, indent=2)

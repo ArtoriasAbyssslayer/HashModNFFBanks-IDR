@@ -177,6 +177,11 @@ class IDRTrainRunner():
         self.num_pixels = self.conf.get_int('train.num_pixels')
         self.total_pixels = self.train_dataset.total_pixels
         self.img_res = self.train_dataset.img_res
+        # Off by default, so thesis configs reproduce their results
+        self.surface_points_weight = self.conf.get_float('train.surface_points_weight', default=0.0)
+        self.surface_points = None
+        if self.surface_points_weight > 0 and self.train_dataset.surface_points is not None:
+            self.surface_points = self.train_dataset.surface_points.to(self.device)
         self.n_batches = len(self.train_dataloader)
         self.plot_freq = self.conf.get_int('train.plot_freq')
         self.plot_conf = self.conf.get_config('plot')
@@ -263,6 +268,11 @@ class IDRTrainRunner():
         ground_truth = to_device(ground_truth, self.device)
         model_outputs = self.model(model_input)
         loss_output = self.loss(model_outputs, ground_truth)
+        if self.surface_points is not None:
+            # measured points lie on the surface, so the network must be zero there
+            chosen = torch.randint(len(self.surface_points), (1024,), device=self.device)
+            loss_output['point_loss'] = self.model.implicit_network(self.surface_points[chosen])[:, 0].abs().mean()
+            loss_output['loss'] = loss_output['loss'] + self.surface_points_weight * loss_output['point_loss']
 
         self.optimizer.zero_grad()
         if self.train_cameras:

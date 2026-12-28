@@ -1,6 +1,7 @@
 """The process behind TrainingSession and PreparationSession. Reports JSON lines on stdout.
 Training stops when "stop" arrives on stdin, and both tasks end when the window goes away."""
 import json
+import math
 import os
 import sys
 import threading
@@ -14,7 +15,7 @@ import torch
 from PIL import Image
 from pyhocon import ConfigFactory, HOCONConverter
 
-from app.session import CODE_DIR, MESSAGE_PREFIX, QUALITY
+from app.session import CODE_DIR, MESSAGE_PREFIX, QUALITY, check_scene
 from training.idr_train import IDRTrainRunner
 from utils import plots
 from utils.device import to_device
@@ -74,6 +75,7 @@ def write_conf(options, folder):
     # The NFFB methods stay as in the thesis: on scan 65 the first corrected version scored worse
     conf.put("model.hash_interpolation", options.get("hash_interpolation", not options["conf"].startswith("FFB")))
     conf.put("model.nffb_corrected", options.get("nffb_corrected", False))
+    conf.put("train.surface_points_weight", options.get("surface_points_weight", 5.0))
     conf.put("train.expname", options["conf"])
     conf.put("dataset", ConfigFactory.from_dict({"data_dir": "", "max_side": QUALITY[options["quality"]]["max_side"]}))
     path = os.path.join(folder, "app.conf")
@@ -100,14 +102,16 @@ def train(options, window):
     os.makedirs(options["output"], exist_ok=True)
     shown = {"time": 0.0, "count": 0}
 
-    def show_result():
+    def show_result(final=False):
         shown["count"] += 1
         # alternate two names: the window may still be reading the previous file
         name = f"live{shown['count'] % 2}"
         preview = os.path.join(trainer.plots_dir, name + ".png")
         trainer.render_preview(preview)
         send("preview", value=preview)
-        mesh = trainer.export_mesh(trainer.plots_dir, name, quality["mesh_resolution"])
+        # the CPU gets coarser surfaces, so that they do not take most of the training time
+        resolution = quality["mesh_resolution"] if trainer.device.type != "cpu" else 64
+        mesh = trainer.export_mesh(trainer.plots_dir, name, resolution * 3 // 2 if final else resolution)
         if mesh:
             send("mesh", value=mesh)
         shown["time"] = time.time()
@@ -117,8 +121,10 @@ def train(options, window):
         if time.time() - shown["time"] > options["preview_seconds"]:
             show_result()
 
+    # an epoch shows every photo once, and the trainer runs epochs 0 to nepochs
+    epochs = options["epochs"] or max(1, math.ceil(quality["steps"] / max(1, len(check_scene(options["scene"])[0]))) - 1)
     trainer = AppTrainer(
-        conf=write_conf(options, options["output"]), batch_size=1, nepochs=options["epochs"] or quality["epochs"],
+        conf=write_conf(options, options["output"]), batch_size=1, nepochs=epochs,
         expname="", gpu_index=options["gpu"], exps_folder_name=options["output"], is_continue=False,
         timestamp="latest", checkpoint="latest", scan_id=-1, data_dir=options["scene"], train_cameras=False,
         validation_slope_print=False, calc_image_similarity=False, on_progress=on_progress)
@@ -130,7 +136,7 @@ def train(options, window):
 
     threading.Thread(target=wait_for_stop, daemon=True).start()
     trainer.run()
-    show_result()
+    show_result(final=True)
 
 
 if __name__ == "__main__":

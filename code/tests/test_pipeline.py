@@ -136,6 +136,18 @@ def test_images_with_alpha_load(tmp_path):
     assert torch.equal(plain, SceneDataset(False, str(tmp_path), scan_id=None).rgb_images[0])
 
 
+def test_surface_points_are_used_only_when_asked(scene, tmp_path):
+    shutil.copytree(scene, tmp_path / "scene")
+    np.save(tmp_path / "scene" / "points.npy", np.random.default_rng(0).normal(size=(100, 3)) * 0.2)
+    assert runner(str(tmp_path / "scene"), tmp_path / "off").surface_points is None
+    conf = tmp_path / "points.conf"
+    conf.write_text(open(CONF).read() + "\ntrain.surface_points_weight = 5.0\n")
+    trainer = runner(str(tmp_path / "scene"), tmp_path / "on", conf=str(conf))
+    trainer.train_dataset.change_sampling_idx(64)
+    values = [trainer.train_step(*trainer.train_dataset.collate_fn([trainer.train_dataset[0]]))[2]["point_loss"] for _ in range(30)]
+    assert values[-1] < 0.7 * values[0]
+
+
 @pytest.mark.parametrize("max_side", [None, 32])
 def test_images_cropped_to_different_sizes(scene, tmp_path, max_side):
     """Cropping the right and bottom moves no pixel, so every sampled ray and colour must still exist in the full scene."""

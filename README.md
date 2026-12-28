@@ -62,8 +62,9 @@ Cutting out the object needs a model file (224 MB). Download
 [BiRefNet-general-bb_swin_v1_tiny-epoch_232.onnx](https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet-general-bb_swin_v1_tiny-epoch_232.onnx)
 into `models/`. Check its licence before distributing it with the app.
 
-Two config switches, both off in the thesis configs so that their results stay reproducible: `model.hash_interpolation` blends
+Config switches, all off in the thesis configs so that their results stay reproducible: `model.hash_interpolation` blends
 between hash grid cells (the app uses it for the hash grid method), and `model.nffb_corrected` is an experimental change to the NFFB encoders.
+A third one, `train.surface_points_weight` (0 by default, 5 in the app), pulls the surface onto the points measured by Add photos (`points.npy`).
 
 These encoders run on all hardware: `FFB`, `StyleModNFFB`, `HashGrid`, `FourierFeatures`, `NerfPos`.
 These need an NVIDIA GPU and their CUDA extensions: `HashGridTcnn`, `FFBTcnn`, `HashGridCUDA`, `PermutohedralEncoder`.

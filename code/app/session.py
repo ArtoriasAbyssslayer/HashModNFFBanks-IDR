@@ -26,15 +26,16 @@ METHODS = {
 }
 
 # Config values replaced by each preset. "Full" is the thesis configuration, which took about
-# 1 second per step on an RX 9060 XT: a day or more for 50 photos. So "Preview" comes first.
+# 1 second per step on an RX 9060 XT. So "Preview" comes first. The length is set in steps, one photo
+# each, so that a few photos train as long as many.
 QUALITY = {
-    "Preview": {"max_side": 400, "epochs": 40, "mesh_resolution": 64, "conf": {
+    "Preview": {"max_side": 400, "steps": 2000, "mesh_resolution": 128, "conf": {
         "train.num_pixels": 1024,
         "model.implicit_network.dims": [256] * 4,
         "model.implicit_network.skip_in": [],
         "model.rendering_network.dims": [256] * 2,
         "model.ray_tracer.n_steps": 64}},
-    "Full": {"max_side": 1600, "epochs": 400, "mesh_resolution": 100, "conf": {}},
+    "Full": {"max_side": 1600, "steps": 20000, "mesh_resolution": 128, "conf": {}},
 }
 
 

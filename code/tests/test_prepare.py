@@ -39,6 +39,26 @@ def surface_points():
     return points[np.abs(synthetic.scene_sdf(points)) < 1e-6]
 
 
+@pytest.mark.parametrize("views", [12, 3])
+def test_scene_is_turned_upright(views):
+    cameras, _, _ = synthetic_cameras()  # z is up
+    tilt = np.linalg.qr(np.random.default_rng(3).normal(size=(3, 3)))[0]
+    tilt *= np.sign(np.linalg.det(tilt))
+    tilted, ups = {}, {}
+    for i, name in enumerate(list(cameras)[:views]):
+        K, pose = cameras[name]
+        pose = pose.copy()
+        ups[name] = (0, -1)
+        if i % 3 == 1:  # held sideways: what was up now points left in the stored pixels
+            pose[:3] = np.array([[0, 1, 0], [-1, 0, 0], [0, 0, 1]]) @ pose[:3]
+            ups[name] = (-1, 0)
+        pose[:3, :3] = pose[:3, :3] @ tilt.T
+        tilted[name] = K, pose
+    turn = prepare.upright(tilted, ups)
+    assert np.allclose(turn @ turn.T, np.eye(3)) and np.linalg.det(turn) > 0
+    assert (turn @ tilt @ [0, 0, 1])[2] > 0.99
+
+
 def test_masks_agree_on_the_whole_object():
     cameras, masks, images = synthetic_cameras()
     points = surface_points()
@@ -83,8 +103,9 @@ def test_written_scene_loads_with_the_same_cameras(tmp_path):
     for name, image in images.items():
         Image.fromarray((image * 255).astype(np.uint8)).save(tmp_path / "flat" / name)
     centre, radius = np.array([0.1, 0.0, 0.2]), 0.8
-    prepare.write_scene(str(tmp_path / "scene"), str(tmp_path / "flat"), cameras, masks, centre, radius)
+    prepare.write_scene(str(tmp_path / "scene"), str(tmp_path / "flat"), cameras, masks, centre, radius, np.array([centre, centre + [0, 0, radius]]))
     dataset = SceneDataset(False, str(tmp_path / "scene"), scan_id=None)
+    assert np.allclose(dataset.surface_points, [[0, 0, 0], [0, 0, 1]], atol=1e-5)
     for (K, pose), intrinsics, camera in zip(cameras.values(), dataset.intrinsics_all, dataset.pose_all):
         assert np.allclose(intrinsics[:3, :3], K, atol=1e-2)
         position = -pose[:3, :3].T @ pose[:3, 3]

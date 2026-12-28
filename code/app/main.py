@@ -1,12 +1,12 @@
 """The app window. Start with: python code/app/main.py [scene folder]"""
 import argparse
 import os
-import shutil
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import numpy as np
+import trimesh
 from imgui_bundle import hello_imgui, imgui, immapp, implot
 from imgui_bundle import portable_file_dialogs as pfd
 from PIL import Image
@@ -131,7 +131,7 @@ class App:
         imgui.set_next_item_width(-1)
         _, self.quality = imgui.combo("##quality", self.quality, self.qualities)
         preset = QUALITY[self.qualities[self.quality]]
-        imgui.text_disabled(f"Images up to {preset['max_side']} px, {preset['epochs']} epochs")
+        imgui.text_disabled(f"Images up to {preset['max_side']} px, {preset['steps']} steps")
         imgui.end_disabled()
 
         imgui.spacing()
@@ -195,7 +195,10 @@ class App:
         if self.save_dialog and self.save_dialog.ready():
             target = self.save_dialog.result()
             if target:
-                shutil.copyfile(self.shown_mesh, target)
+                # previews have y pointing down; most 3D programs expect it to point up
+                mesh = trimesh.load(self.shown_mesh, process=False)
+                mesh.apply_transform(np.diag([1.0, -1.0, -1.0, 1.0]))
+                mesh.export(target)
                 self.notice = "Saved " + target
             self.save_dialog = None
         imgui.same_line()
