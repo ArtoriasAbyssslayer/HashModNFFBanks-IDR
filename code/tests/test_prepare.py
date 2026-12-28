@@ -39,6 +39,28 @@ def surface_points():
     return points[np.abs(synthetic.scene_sdf(points)) < 1e-6]
 
 
+def test_masks_agree_on_the_whole_object():
+    cameras, masks, images = synthetic_cameras()
+    points = surface_points()
+    pixels = {name: (image * 255).astype(np.uint8) for name, image in images.items()}
+    tracks = [[] for _ in points]
+    for name, (K, pose) in cameras.items():
+        p = (points @ pose[:3, :3].T + pose[:3, 3]) @ K.T
+        for track, (u, v) in zip(tracks, p[:, :2] / p[:, 2:]):
+            track.append((name, u, v))
+    kept = prepare.agree_on_object(pixels, masks, cameras, points, tracks)
+    assert all(kept[name] is masks[name] for name in masks)  # complete masks stay as they are
+    damaged = dict(masks)
+    for name in list(masks)[:3]:
+        rows = np.flatnonzero(masks[name].any(1))
+        damaged[name] = masks[name].copy()
+        damaged[name][rows[len(rows) * 2 // 3]:] = False
+    fixed = prepare.agree_on_object(pixels, damaged, cameras, points, tracks)
+    for name in list(masks)[:3]:
+        overlap = lambda mask: (mask & masks[name]).sum() / (mask | masks[name]).sum()
+        assert overlap(damaged[name]) < 0.85 and overlap(fixed[name]) > 0.93
+
+
 def test_object_sphere_ignores_the_background():
     cameras, masks, _ = synthetic_cameras()
     points = surface_points()

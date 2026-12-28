@@ -15,7 +15,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from app.masks import load_masker
+from app.masks import check_model, load_masker
 
 PHOTO_TYPES = (".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp")
 MIN_PHOTOS = 8
@@ -114,6 +114,62 @@ def seen_in_masks(points, cameras, masks):
     return hits / len(cameras)
 
 
+def refill_mask(image, mask, pixels):
+    """Add the part of the object that a mask lost. pixels are the object's surface points seen
+    from this camera, which must all lie inside a complete mask. A complete mask is returned as it is."""
+    height, width = mask.shape
+    side = max(height, width)
+    u, v = pixels.T
+    u, v = pixels[(u >= 0) & (v >= 0) & (u < width) & (v < height)].astype(int).T
+    near = cv2.dilate(mask.astype(np.uint8), np.ones((2 * (side // 150) + 1,) * 2))
+    outside = near[v, u] == 0
+    lost = np.zeros((height, width), np.float32)
+    lost[v[outside], u[outside]] = 1
+    window = side // 16 | 1
+    # Good masks had at most 4 stray points together, from matching errors
+    if cv2.boxFilter(lost, -1, (window, window), normalize=False).max() < 10:
+        return mask
+
+    def disc(r):
+        return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+
+    # At 400 pixels: the area covered by the points is probably object. GrabCut finds its edge.
+    scale = min(1, 400 / side)
+    size = max(1, round(width * scale)), max(1, round(height * scale))
+    known = cv2.resize(mask.astype(np.uint8), size, interpolation=cv2.INTER_AREA) > 0
+    points = np.zeros(size[::-1], np.uint8)
+    points[np.minimum((v * scale).astype(int), size[1] - 1), np.minimum((u * scale).astype(int), size[0] - 1)] = 1
+    points[cv2.boxFilter(points.astype(np.float32), -1, (25, 25), normalize=False) < 4] = 0  # strays
+    covered = cv2.morphologyEx(cv2.dilate(points, disc(3)), cv2.MORPH_CLOSE, disc(14)) > 0
+    labels = np.full(known.shape, cv2.GC_BGD, np.uint8)
+    labels[cv2.dilate((covered | known).astype(np.uint8), disc(12)) > 0] = cv2.GC_PR_BGD
+    labels[covered] = cv2.GC_PR_FGD
+    labels[(points > 0) | known] = cv2.GC_FGD
+    cv2.grabCut(cv2.resize(image, size, interpolation=cv2.INTER_AREA), labels, None,
+                np.zeros((1, 65)), np.zeros((1, 65)), 4, cv2.GC_INIT_WITH_MASK)
+    found = np.isin(labels, (cv2.GC_FGD, cv2.GC_PR_FGD)).astype(np.uint8)
+    found = cv2.morphologyEx(found, cv2.MORPH_OPEN, disc(2)).astype(np.float32)
+    return mask | (cv2.resize(found, (width, height), interpolation=cv2.INTER_LINEAR) > 0.5)
+
+
+def agree_on_object(images, masks, cameras, points, tracks, passes=2):
+    """Make the masks show the same object in every photo, for example with or without its base.
+    tracks holds, for each 3D point, the photos and pixels it was matched in. A point belongs to the
+    object if at least 60% of those pixels are inside their masks."""
+    masks = dict(masks)
+    for _ in range(passes):  # refilled masks bring in more points
+        share = np.array([np.mean([masks[name][min(int(v), masks[name].shape[0] - 1), min(int(u), masks[name].shape[1] - 1)]
+                                   for name, u, v in track]) for track in tracks])
+        on_object = points[share >= 0.6]
+        if len(on_object) == 0:
+            break
+        for name, (K, pose) in cameras.items():
+            local = on_object @ pose[:3, :3].T + pose[:3, 3]
+            seen = local[local[:, 2] > 1e-6] @ K.T
+            masks[name] = refill_mask(images[name], masks[name], seen[:, :2] / seen[:, 2:])
+    return masks
+
+
 def object_sphere(points, cameras, masks, agreement=0.9):
     """Centre and radius of the object: carve the volume all masks agree on, twice."""
     inliers = points[seen_in_masks(points, cameras, masks) >= agreement]
@@ -158,7 +214,8 @@ def prepare_scene(photos, scene, masker=None, max_side=1600, report=lambda fract
         raise PreparationError(f"Photo folder not found: {photos}")
     if os.path.exists(scene) and os.listdir(scene):
         raise PreparationError(f"The scene folder is not empty: {scene}")
-    masker = masker or load_masker()
+    if masker is None:
+        check_model()  # say so now, but load it only once the cameras are found
     work = os.path.join(scene, "work")
     os.makedirs(work)
 
@@ -175,12 +232,19 @@ def prepare_scene(photos, scene, masker=None, max_side=1600, report=lambda fract
         raise PreparationError(f"Camera positions were found for only {len(cameras)} of {len(names)} photos. "
                                "Take more photos with at least two thirds overlap.")
 
-    masks = {}
+    masker = masker or load_masker()
+    masks, pixels = {}, {}
     for index, name in enumerate(sorted(cameras)):
         report(0.6 + 0.35 * index / len(cameras), f"Cutting out the object: photo {index + 1} of {len(cameras)}")
-        masks[name] = masker(np.asarray(Image.open(os.path.join(images, name)).convert("RGB")))
-    report(0.95, "Measuring the object")
+        pixels[name] = np.asarray(Image.open(os.path.join(images, name)).convert("RGB"))
+        masks[name] = masker(pixels[name])
+    report(0.95, "Comparing the masks")
+    solved = reconstruction.images
     points = np.array([point.xyz for point in reconstruction.points3D.values()])
+    tracks = [[(solved[e.image_id].name, *solved[e.image_id].points2D[e.point2D_idx].xy) for e in point.track.elements]
+              for point in reconstruction.points3D.values()]
+    masks = agree_on_object(pixels, masks, cameras, points, tracks)
+    report(0.97, "Measuring the object")
     centre, radius = object_sphere(points, cameras, masks)
     write_scene(scene, images, cameras, masks, centre, radius)
     summary = {"photos": os.path.abspath(photos), "used": len(cameras), "left_out": left_out}

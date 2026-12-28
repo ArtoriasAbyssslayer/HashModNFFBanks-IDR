@@ -25,10 +25,14 @@ def largest_part(mask):
     return labels == 1 + stats[1:, cv2.CC_STAT_AREA].argmax()
 
 
-def load_masker(path=MODEL_PATH, providers=("DmlExecutionProvider", "CPUExecutionProvider")):
-    """A function from an RGB uint8 image to a boolean object mask of the same size."""
+def check_model(path=MODEL_PATH):
     if not os.path.exists(path):
         raise MaskModelMissing(f"The mask model is missing. Download {MODEL_URL} to {path}")
+
+
+def load_masker(path=MODEL_PATH, providers=("DmlExecutionProvider", "CPUExecutionProvider")):
+    """A function from an RGB uint8 image to a boolean object mask of the same size."""
+    check_model(path)
     import onnxruntime
 
     available = onnxruntime.get_available_providers()
