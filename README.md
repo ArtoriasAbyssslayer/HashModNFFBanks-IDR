@@ -38,6 +38,20 @@ Now you can pull the docker image  I made and exists in the packages and run the
 Docker image: [docker_image](https://github.com/ArtoriasAbyssslayer/HashModNFFBanks-IDR/pkgs/container/hashmod-nffbanks-idr) <br>
 Docker Files/INFO [docker-files](https://github.com/ArtoriasAbyssslayer/HashModNFFBanks-IDR/tree/master/.docker)<br>
 Docker Setup: [DOCKER_SETUP.md](https://github.com/ArtoriasAbyssslayer/HashModNFFBanks-IDR/blob/master/.docker/DOCKER_SETUP.md)
+### Running without Docker (AMD, NVIDIA or CPU)
+Install PyTorch for your hardware first, then from the repository folder:
+```
+python -m venv --system-site-packages .venv
+.venv\Scripts\activate
+pip install -r requirements-local.txt
+pytest code/tests
+```
+Training picks the best working GPU and falls back to the CPU. Use `--gpu cpu` or `--gpu 0` to choose one yourself.
+To train on a scene folder anywhere on disk (with `image/`, `mask/` and `cameras.npz`), pass `--data_dir PATH` instead of `--scan_id`.
+
+These encoders run on all hardware: `FFB`, `StyleModNFFB`, `HashGrid`, `FourierFeatures`, `NerfPos`.
+These need an NVIDIA GPU and their CUDA extensions: `HashGridTcnn`, `FFBTcnn`, `HashGridCUDA`, `PermutohedralEncoder`.
+
 ## Usage
 ### Multiview 3D reconstruction
 #### Data

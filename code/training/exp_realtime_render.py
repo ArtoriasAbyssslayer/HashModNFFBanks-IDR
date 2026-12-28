@@ -54,16 +54,7 @@ def main():
     except ImportError as e:
         print(f"[WARNING] Real-time package not available: {e}")
     
-    # GPU Setup
-    gpu = args.gpu
-    if gpu == 'auto':
-        try:
-            import GPUtil
-            deviceIDs = GPUtil.getAvailable(order='memory', limit=1, maxLoad=0.5, maxMemory=0.5)
-            gpu = deviceIDs[0] if len(deviceIDs) > 0 else 0
-        except:
-            gpu = 0
-    
+    gpu = args.gpu  # the trainer resolves 'auto'
     print(f"\n[INFO] Using GPU: {gpu}")
     
     # Create trainer with all required parameters

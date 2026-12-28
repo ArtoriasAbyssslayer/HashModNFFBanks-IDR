@@ -12,9 +12,6 @@ from model.embeddings.frequency_enc import FourierFeature as FrequencyEncoding
 """
 # ---- constants
 HASH_PRIMES = [1,3,2654435761,805459861,3674653429,2097192037,1434869437,2165219737]
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-# save tensor to gpu slow 
-primes = torch.tensor(HASH_PRIMES).to(DEVICE)
 # _get_primes is deprecated and not used because I used fixed primes array 
 def _get_primes(d: torch.Tensor):
     if  d < len(HASH_PRIMES):
@@ -69,8 +66,9 @@ class _HashGridMLP(nn.Module):
         std = 1e-4
         # custom_kaiming_uniform_(embedding.weight, std = std, a=0)
         nn.init.uniform_(embedding.weight, -std, std) 
-        self.embedding = embedding.to(DEVICE)
-        self.primes = primes
+        self.embedding = embedding
+        # not saved in checkpoints, moves with the module
+        self.register_buffer('primes', torch.tensor(HASH_PRIMES), persistent=False)
 
         # create interpolation binary mask
         n_neigs = 1 << self.dim
@@ -136,9 +134,9 @@ class MultiResHashGridMLP(nn.Module):
                     max_points_per_level,
                     self.hashmap_size,
                     resolution))
-            self.levels = nn.Sequential(*levels).to(DEVICE)
+            self.levels = nn.Sequential(*levels)
             if self.include_input == True:
-                self.freq_encoding = FrequencyEncoding(in_dim,(math.log(desired_resolution) - math.log(base_resolution)) / (base_resolution - 1),num_channels=n_levels,include_input=True).to(DEVICE)  
+                self.freq_encoding = FrequencyEncoding(in_dim,(math.log(desired_resolution) - math.log(base_resolution)) / (base_resolution - 1),num_channels=n_levels,include_input=True)  
             # Frequency Encoding Applied to Auxiliary Input which is concatenated to the HashGrid Embeddings
             if(include_input == True):
                 output_dim = n_levels * max_points_per_level + (self.freq_encoding.embeddings_dim-in_dim)

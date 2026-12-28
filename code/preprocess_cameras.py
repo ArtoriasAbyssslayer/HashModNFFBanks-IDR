@@ -40,7 +40,7 @@ def get_fundamental_matrix(P_1,P_2):
 # possible depth of the point, considering the second image silhouette (index j)
 def get_min_max_d(curx, cury, P_j, silhouette_j, P_0, Fj0, j):
     # transfer point to line using the fundamental matrix:
-    cur_l_1=Fj0 @ np.array([curx,cury,1.0]).astype(np.float)
+    cur_l_1=Fj0 @ np.array([curx,cury,1.0]).astype(np.float64)
     cur_l_1 = cur_l_1 / np.linalg.norm(cur_l_1[:2])
 
     # Distances of the silhouette points from the epipolar line:
@@ -49,7 +49,7 @@ def get_min_max_d(curx, cury, P_j, silhouette_j, P_0, Fj0, j):
 
     if relevant_matching_points_1.shape[1]==0:
         return (0.0,0.0)
-    X = cv2.triangulatePoints(P_0, P_j, np.tile(np.array([curx, cury]).astype(np.float),
+    X = cv2.triangulatePoints(P_0, P_j, np.tile(np.array([curx, cury]).astype(np.float64),
                                                 (relevant_matching_points_1.shape[1], 1)).T,
                               relevant_matching_points_1[:2, :])
     depths = P_0[2] @ (X / X[3])
@@ -81,7 +81,7 @@ def get_all_mask_points(masks_dir):
         mask_points = np.where(img.max(axis=2) > 0.5)
         xs = mask_points[1]
         ys = mask_points[0]
-        mask_points_all.append(np.stack((xs,ys,np.ones_like(xs))).astype(np.float))
+        mask_points_all.append(np.stack((xs,ys,np.ones_like(xs))).astype(np.float64))
         mask_ims.append(cur_mask)
     return mask_points_all,np.array(mask_ims)
 
@@ -99,7 +99,7 @@ def refine_visual_hull(masks, Ps, scale, center):
     for i in range(num_cam):
         proji = Ps[i] @ np.concatenate((points, np.ones((1, GRID_SIZE*GRID_SIZE*GRID_SIZE))), axis=0)
         depths = proji[2]
-        proj_pixels = np.round(proji[:2] / depths).astype(np.long)
+        proj_pixels = np.round(proji[:2] / depths).astype(np.int64)
         relevant_inds = np.logical_and(proj_pixels[0] >= 0, proj_pixels[1] < im_height)
         relevant_inds = np.logical_and(relevant_inds, proj_pixels[0] < im_width)
         relevant_inds = np.logical_and(relevant_inds, proj_pixels[1] >= 0)

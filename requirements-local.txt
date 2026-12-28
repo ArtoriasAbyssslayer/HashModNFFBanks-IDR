@@ -1,0 +1,21 @@
+# For running directly on Windows or Linux with Python 3.12, on AMD, NVIDIA or CPU.
+# Install PyTorch and torchvision for your hardware first; they are left out on purpose
+# so that pip does not replace a ROCm or CUDA build. Docker keeps using .docker/requirements.txt.
+numpy>=2.0
+scipy
+pyhocon>=0.3.61
+imageio>=2.34
+scikit-image>=0.24
+opencv-python>=4.10
+Pillow
+matplotlib
+plotly
+trimesh
+tensorboard
+setuptools
+# evaluation
+cvxpy
+lpips
+torchmetrics
+# tests
+pytest

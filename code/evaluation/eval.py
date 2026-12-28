@@ -1,18 +1,17 @@
-import sys
-sys.path.append('../code')
 import argparse
-import GPUtil
 import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from pyhocon import ConfigFactory
 import torch
 import numpy as np
-import cvxpy as cp
 from PIL import Image
 import math
 import warnings
 import utils.general as utils
 import utils.plots as plt
 from utils import rend_util
+from utils.device import select_hardware
 from model.metrics import calculate_lpips, calculate_psnr, ssim_similarity, chamfer_distance
 
 # some warnings to suppress
@@ -45,7 +44,7 @@ def evaluate(**kwargs):
 
     timestamp = kwargs['timestamp']
     if timestamp == 'latest':
-        exp_path = os.path.join('../', exps_folder_name, expname)
+        exp_path = os.path.join(utils.PROJECT_ROOT, exps_folder_name, expname)
         if not os.path.exists(exp_path):
             print('WRONG EXP FOLDER')
             exit()
@@ -55,14 +54,16 @@ def evaluate(**kwargs):
             exit()
         timestamp = timestamps[-1]
 
-    utils.mkdir_ifnotexists(os.path.join('../', evals_folder_name))
-    expdir = os.path.join('../', exps_folder_name, expname)
-    evaldir = os.path.join('../', evals_folder_name, expname)
+    utils.mkdir_ifnotexists(os.path.join(utils.PROJECT_ROOT, evals_folder_name))
+    expdir = os.path.join(utils.PROJECT_ROOT, exps_folder_name, expname)
+    evaldir = os.path.join(utils.PROJECT_ROOT, evals_folder_name, expname)
     utils.mkdir_ifnotexists(evaldir)
 
     # Load model
     model = utils.get_class(conf.get_string('train.model_class'))(conf=conf.get_config('model'))
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    hardware = select_hardware(kwargs.get('gpu', 'auto'))
+    device = hardware.device
+    print('Hardware: {0}'.format(hardware))
     model.to(device)
 
     # Load dataset
@@ -132,7 +133,8 @@ def evaluate(**kwargs):
                 model,
                 chunk_size=2**16
             ),
-            resolution=kwargs['resolution']
+            resolution=kwargs['resolution'],
+            device=device
         )
 
         # Apply camera/world transforms
@@ -193,8 +195,8 @@ def evaluate(**kwargs):
         print(f"RENDERING EVALUATION {scan_id}: ssim mean = {np.mean(ssims):.2f} ; ssim std = {np.std(ssims):.2f}")
         print(f"RENDERING EVALUATION {scan_id}: lpips mean = {np.mean(lpips_values):.2f} ; lpips std = {np.std(lpips_values):.2f}")
         # Calculate Chamfer Distance between predicted mesh and gt mesh
-        if eval_dataset.gt_mesh is not None:
-            gt_mesh = eval_dataset.gt_mesh
+        gt_mesh = getattr(eval_dataset, 'gt_mesh', None)  # SceneDataset does not provide one yet
+        if gt_mesh is not None:
             gt_mesh.apply_transform(scale_mat)
             chamfer_dist = chamfer_distance(
                 torch.from_numpy(np.array(mesh_clean.vertices)).float().to(device),
@@ -222,6 +224,8 @@ def evaluate(**kwargs):
 
 def get_cameras_accuracy(pred_Rs, gt_Rs, pred_ts, gt_ts,):
     ''' Align predicted pose to gt pose and print cameras accuracy'''
+    import cvxpy as cp  # only needed for trained cameras
+
     # find rotation
     d = pred_Rs.shape[-1]
     n = pred_Rs.shape[0]
@@ -281,8 +285,6 @@ def calculate_psnr(img1, img2, mask):
 if __name__ == '__main__':
     warnings.filterwarnings("ignore", category=UserWarning, module="asset.symbol")
     # Set environment variables for consistent behavior
-    os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
-    os.environ["TORCH_USE_CUDA_DSA"] = "1"
     os.environ['TF_ENABLE_ONEDNN_OPTS'] = '0'  
     os.environ['TF_CPP_MIN_LOG_LEVEL'] = '1'  
     parser = argparse.ArgumentParser()
@@ -300,16 +302,8 @@ if __name__ == '__main__':
     
     opt = parser.parse_args()
 
-    if opt.gpu == "auto":
-        deviceIDs = GPUtil.getAvailable(order='memory', limit=1, maxLoad=1.0, maxMemory=1.0, includeNan=False, excludeID=[], excludeUUID=[])
-        gpu = deviceIDs[0]
-    else:
-        gpu = opt.gpu
-
-    if (not gpu == 'ignore'):
-        os.environ["CUDA_VISIBLE_DEVICES"] = '{0}'.format(gpu)
-
     evaluate(conf=opt.conf,
+             gpu=opt.gpu,
              expname=opt.expname,
              exps_folder_name=opt.exps_folder,
              evals_folder_name='evals',

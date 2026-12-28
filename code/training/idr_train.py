@@ -3,23 +3,29 @@ import shutil
 from datetime import datetime
 from pyhocon import ConfigFactory
 import sys
+import threading
 import torch
 import utils.general as utils
 import utils.plots as plt
 
 from torch.utils.tensorboard import SummaryWriter
-#from torch.cuda.amp import  GradScaler
+from utils.device import configure, empty_cache, select_hardware, to_device
 
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
 class IDRTrainRunner():
+    """Trains one scene.
+
+    A user interface can pass `on_progress`, called with a dict of plain numbers after every
+    step, and call `request_stop()` from another thread to end training after the current
+    step with a checkpoint saved.
+    """
     def __init__(self,**kwargs):
-        # add fixed random seed for reproducibility
-        if torch.cuda.is_available():
-            torch.cuda.manual_seed(42)
-            torch.cuda.manual_seed_all(42)       
-        # Limit the number of pytorch threads to 1 to avoid OOM errors -> Ommit if you don't care about resources
-        
-        torch.set_num_threads(1)    
+        self.hardware = select_hardware(kwargs.get('gpu_index', 'auto'))
+        self.device = self.hardware.device
+        configure(self.hardware)
+        print('Hardware: {0}'.format(self.hardware))
+        self.on_progress = kwargs.get('on_progress')
+        self._stop = threading.Event()
         torch.set_default_dtype(torch.float32)
         
         # Load Training Parameters
@@ -27,27 +33,25 @@ class IDRTrainRunner():
         self.batch_size = kwargs['batch_size']
         self.nepochs = kwargs['nepochs']
         self.exps_folder_name = kwargs['exps_folder_name']
-        self.GPU_INDEX = kwargs['gpu_index']
-        
-        # device = torch.device(f"cuda:{self.GPU_INDEX}" if torch.cuda.is_available() else "cpu")
-        # torch.cuda.set_per_process_memory_fraction(0.9, device=device)
-        
         self.train_cameras = kwargs['train_cameras']
         self.expname = self.conf.get_string('train.expname') + kwargs['expname']
+        # data_dir is a scene folder anywhere on disk and replaces the config's dataset and scan id
+        data_dir = kwargs.get('data_dir')
         scan_id = kwargs['scan_id'] if kwargs['scan_id'] != -1 else self.conf.get_int('dataset.scan_id', default=-1)
-        
-        
+        if data_dir:
+            data_dir = os.path.abspath(data_dir)
+            scan_id = os.path.basename(data_dir)
+
         # Evaluate while training Parameters - Validation Slope
         self.validation_slope_print = kwargs['validation_slope_print']
         self.calc_image_similarity = kwargs['calc_image_similarity']
-        if self.validation_slope_print:
-            self.eval_epochs = 49
+        self.eval_epochs = 49
         if scan_id != -1:
             self.expname = self.expname + '_{0}'.format(scan_id)
 
         if kwargs['is_continue'] and kwargs['timestamp'] == 'latest':
-            if os.path.exists(os.path.join('../',kwargs['exps_folder_name'],self.expname)):
-                timestamps = os.listdir(os.path.join('../',kwargs['exps_folder_name'],self.expname))
+            if os.path.exists(os.path.join(utils.PROJECT_ROOT, kwargs['exps_folder_name'],self.expname)):
+                timestamps = os.listdir(os.path.join(utils.PROJECT_ROOT, kwargs['exps_folder_name'],self.expname))
                 if (len(timestamps)) == 0:
                     is_continue = False
                     timestamp = None
@@ -61,8 +65,8 @@ class IDRTrainRunner():
             timestamp = kwargs['timestamp']
             is_continue = kwargs['is_continue']
 
-        utils.mkdir_ifnotexists(os.path.join('../',self.exps_folder_name))
-        self.expdir = os.path.join('../', self.exps_folder_name, self.expname)
+        utils.mkdir_ifnotexists(os.path.join(utils.PROJECT_ROOT, self.exps_folder_name))
+        self.expdir = os.path.join(utils.PROJECT_ROOT,  self.exps_folder_name, self.expname)
         utils.mkdir_ifnotexists(self.expdir)
         self.timestamp = '{:%Y_%m_%d_%H_%M_%S}'.format(datetime.now())
         utils.mkdir_ifnotexists(os.path.join(self.expdir, self.timestamp))
@@ -97,9 +101,6 @@ class IDRTrainRunner():
         else:
             shutil.copy2(source, destination)
 
-        if (not self.GPU_INDEX == 'ignore'):
-            os.environ["CUDA_VISIBLE_DEVICES"] = '{0}'.format(self.GPU_INDEX)
-
         print('shell command : {0}'.format(' '.join(sys.argv)))
 
         print('Loading data ...')
@@ -107,6 +108,9 @@ class IDRTrainRunner():
         dataset_conf = self.conf.get_config('dataset')
         if kwargs['scan_id'] != -1:
             dataset_conf['scan_id'] = kwargs['scan_id']
+        if data_dir:
+            dataset_conf['data_dir'] = data_dir
+            dataset_conf['scan_id'] = None
 
         self.train_dataset = utils.get_class(self.conf.get_string('train.dataset_class'))(self.train_cameras,
                                                                                           **dataset_conf)
@@ -127,8 +131,7 @@ class IDRTrainRunner():
         
         self.model_conf = self.conf.get_config('model')
         self.model = utils.get_class(self.conf.get_string('train.model_class'))(conf=self.conf.get_config('model'))
-        if torch.cuda.is_available():
-            self.model.cuda()
+        self.model.to(self.device)
 
         self.loss = utils.get_class(self.conf.get_string('train.loss_class'))(**self.conf.get_config('loss'))
 
@@ -141,7 +144,7 @@ class IDRTrainRunner():
         # settings for camera optimization
         if self.train_cameras:
             num_images = len(self.train_dataset)
-            self.pose_vecs = torch.nn.Embedding(num_images, 7, sparse=True).cuda()
+            self.pose_vecs = torch.nn.Embedding(num_images, 7, sparse=True).to(self.device)
             self.pose_vecs.weight.data.copy_(self.train_dataset.get_pose_init())
 
             self.optimizer_cam = torch.optim.SparseAdam(self.pose_vecs.parameters(), self.conf.get_float('train.learning_rate_cam'))
@@ -151,26 +154,24 @@ class IDRTrainRunner():
             old_checkpnts_dir = os.path.join(self.expdir, timestamp, 'checkpoints')
 
             saved_model_state = torch.load(
-                os.path.join(old_checkpnts_dir, 'ModelParameters', str(kwargs['checkpoint']) + ".pth"))
+                os.path.join(old_checkpnts_dir, 'ModelParameters', str(kwargs['checkpoint']) + ".pth"), map_location=self.device)
             self.model.load_state_dict(saved_model_state["model_state_dict"])
             self.start_epoch = saved_model_state['epoch']
-            if self.validation_slope_print:
-                self.eval_epochs = self.start_epoch + self.eval_epochs
             data = torch.load(
-                os.path.join(old_checkpnts_dir, 'OptimizerParameters', str(kwargs['checkpoint']) + ".pth"))
+                os.path.join(old_checkpnts_dir, 'OptimizerParameters', str(kwargs['checkpoint']) + ".pth"), map_location=self.device)
             self.optimizer.load_state_dict(data["optimizer_state_dict"])
 
             data = torch.load(
-                os.path.join(old_checkpnts_dir, self.scheduler_params_subdir, str(kwargs['checkpoint']) + ".pth"))
+                os.path.join(old_checkpnts_dir, self.scheduler_params_subdir, str(kwargs['checkpoint']) + ".pth"), map_location=self.device)
             self.scheduler.load_state_dict(data["scheduler_state_dict"])
 
             if self.train_cameras:
                 data = torch.load(
-                    os.path.join(old_checkpnts_dir, self.optimizer_cam_params_subdir, str(kwargs['checkpoint']) + ".pth"))
+                    os.path.join(old_checkpnts_dir, self.optimizer_cam_params_subdir, str(kwargs['checkpoint']) + ".pth"), map_location=self.device)
                 self.optimizer_cam.load_state_dict(data["optimizer_cam_state_dict"])
 
                 data = torch.load(
-                    os.path.join(old_checkpnts_dir, self.cam_params_subdir, str(kwargs['checkpoint']) + ".pth"))
+                    os.path.join(old_checkpnts_dir, self.cam_params_subdir, str(kwargs['checkpoint']) + ".pth"), map_location=self.device)
                 self.pose_vecs.load_state_dict(data["pose_vecs_state_dict"])
 
         self.num_pixels = self.conf.get_int('train.num_pixels')
@@ -185,7 +186,10 @@ class IDRTrainRunner():
         for acc in self.alpha_milestones:
             if self.start_epoch > acc:
                 self.loss.alpha = self.loss.alpha * self.alpha_factor
-        # self.scaler = GradScaler()
+
+    def request_stop(self):
+        self._stop.set()
+
     def save_checkpoints(self, epoch):
         torch.save(
             {"epoch": epoch, "model_state_dict": self.model.state_dict()},
@@ -223,123 +227,108 @@ class IDRTrainRunner():
                 {"epoch": epoch, "pose_vecs_state_dict": self.pose_vecs.state_dict()},
                 os.path.join(self.checkpoints_path, self.cam_params_subdir, "latest.pth"))
 
+    def prepare_input(self, indices, model_input):
+        """Move a batch to the training device and fill in the camera poses."""
+        model_input = to_device(model_input, self.device)
+        if self.train_cameras:
+            model_input['pose'] = self.pose_vecs(indices.to(self.device))
+        return model_input
+
+    def plot_view(self, epoch):
+        """Render one random training view in full and save it with the current surface."""
+        self.clear_gpu_memory()
+        self.model.eval()
+        if self.train_cameras:
+            self.pose_vecs.eval()
+        self.train_dataset.change_sampling_idx(-1)
+        indices, model_input, ground_truth = next(iter(self.plot_dataloader))
+        print("Plotting pose: {0}".format(indices.tolist()))
+        model_input = self.prepare_input(indices, model_input)
+
+        res = []
+        for s in utils.split_input(model_input, self.total_pixels):
+            out = self.model(s)
+            res.append({key: out[key].detach()
+                        for key in ('points', 'rgb_values', 'network_object_mask', 'object_mask')})
+        model_outputs = utils.merge_output(res, self.total_pixels, ground_truth['rgb'].shape[0])
+
+        plt.plot(self.model, indices, model_outputs, model_input['pose'], ground_truth['rgb'],
+                 self.plots_dir, epoch, self.img_res, **self.plot_conf)
+        self.model.train()
+        if self.train_cameras:
+            self.pose_vecs.train()
+
+    def train_step(self, indices, model_input, ground_truth):
+        model_input = self.prepare_input(indices, model_input)
+        ground_truth = to_device(ground_truth, self.device)
+        model_outputs = self.model(model_input)
+        loss_output = self.loss(model_outputs, ground_truth)
+
+        self.optimizer.zero_grad()
+        if self.train_cameras:
+            self.optimizer_cam.zero_grad()
+        loss_output['loss'].backward()
+        # Clip gradients to avoid gradient explosion
+        torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
+        self.optimizer.step()
+        if self.train_cameras:
+            self.optimizer_cam.step()
+        return model_outputs, ground_truth, {key: value.item() for key, value in loss_output.items()}
+
     def run(self):
         print("training...")
-        # make sure that the environment variable is set to 1 for using CUDA Dynamic Shared Memory
-        # assert os.environ["TORCH_CUDA_USE_DSA"] == "1"
-        # Initialize average losses buffer for Validation Slope print
-        losses = []  
-        #scaler = self.scaler
+        losses = []  # every step, for the validation slope plot
+        epoch = self.start_epoch
         self.writer = SummaryWriter(log_dir=os.path.join(self.expdir, self.timestamp, 'logs'))
-        for epoch in range(self.start_epoch, self.nepochs + 1):
-            if epoch in self.alpha_milestones:
-                self.loss.alpha = self.loss.alpha * self.alpha_factor
-            if epoch % 10 == 0:
-                self.save_checkpoints(epoch)
-            if epoch % self.plot_freq == 0:
-                self.clear_gpu_memory()
-                self.model.eval()
-                if self.train_cameras:
-                    self.pose_vecs.eval()
-                self.train_dataset.change_sampling_idx(-1)
-                indices, model_input, ground_truth = next(iter(self.plot_dataloader))
-                print("Ploting pose:{0}".format(indices.item()))
-                model_input["intrinsics"] = model_input["intrinsics"].cuda()
-                model_input["uv"] = model_input["uv"].cuda()
-                model_input["object_mask"] = model_input["object_mask"].cuda()
+        try:
+            for epoch in range(self.start_epoch, self.nepochs + 1):
+                if self._stop.is_set():
+                    break
+                self.train_epoch(epoch, losses)
+        finally:
+            self.writer.close()
+        if self._stop.is_set():
+            self.save_checkpoints(epoch)
+            print("Stopped at epoch {0}, checkpoint saved".format(epoch))
 
-                if self.train_cameras:
-                    pose_input = self.pose_vecs(indices.cuda())
-                    model_input['pose'] = pose_input
-                else:
-                    model_input['pose'] = model_input['pose'].cuda()
+    def train_epoch(self, epoch, losses):
+        if epoch in self.alpha_milestones:
+            self.loss.alpha = self.loss.alpha * self.alpha_factor
+        if epoch % 10 == 0:
+            self.save_checkpoints(epoch)
+        if epoch % self.plot_freq == 0:
+            self.plot_view(epoch)
 
-                split = utils.split_input(model_input, self.total_pixels)
-                res = []
-                
-                for s in split:
-                    out = self.model(s)
-                    res.append({
-                        'points': out['points'].detach(),
-                        'rgb_values': out['rgb_values'].detach(),
-                        'network_object_mask': out['network_object_mask'].detach(),
-                        'object_mask': out['object_mask'].detach()
-                    })
+        self.train_dataset.change_sampling_idx(self.num_pixels)
+        for data_index, batch in enumerate(self.train_dataloader):
+            model_outputs, ground_truth, values = self.train_step(*batch)
+            losses.append(values['loss'])
+            lr = self.scheduler.get_last_lr()[0]
+            print('{0} [{1}] ({2}/{3}): loss = {4}, rgb_loss = {5}, eikonal_loss = {6}, mask_loss = {7}, alpha = {8}, lr = {9}'
+                  .format(self.expname, epoch, data_index, self.n_batches, values['loss'], values['rgb_loss'],
+                          values['eikonal_loss'], values['mask_loss'], self.loss.alpha, lr))
+            if self.on_progress:
+                self.on_progress({'epoch': epoch, 'n_epochs': self.nepochs, 'step': data_index,
+                                  'n_steps': self.n_batches, 'lr': lr, **values})
+            if self._stop.is_set():
+                return
 
-                batch_size = ground_truth['rgb'].shape[0]
-                model_outputs = utils.merge_output(res, self.total_pixels, batch_size)
+        if (epoch - self.start_epoch) % (self.eval_epochs + 1) == 0:
+            if self.validation_slope_print:
+                self.validation_loss_slope(losses, epoch)
+            if self.calc_image_similarity:
+                self.calc_image_similarity_metrics(model_outputs['rgb_values'], ground_truth['rgb'], epoch)
+        self.writer.add_scalar('Loss/loss', values['loss'], epoch)
+        self.writer.add_scalar('Loss/color_loss', values['rgb_loss'], epoch)
+        self.writer.add_scalar('Loss/eikonal_loss', values['eikonal_loss'], epoch)
+        self.writer.add_scalar('Loss/mask_loss', values['mask_loss'], epoch)
+        self.clear_gpu_memory()
+        self.scheduler.step()
 
-                plt.plot(self.model,
-                        indices,
-                        model_outputs,
-                        model_input['pose'],
-                        ground_truth['rgb'],
-                        self.plots_dir,
-                        epoch,
-                        self.img_res,
-                        **self.plot_conf
-                        )
-                self.model.train()
-                if self.train_cameras:
-                    self.pose_vecs.train()
-           
-            self.train_dataset.change_sampling_idx(self.num_pixels)
-
-            for data_index, (indices, model_input, ground_truth) in enumerate(self.train_dataloader):
-
-                model_input["intrinsics"] = model_input["intrinsics"].cuda()
-                model_input["uv"] = model_input["uv"].cuda()
-                model_input["object_mask"] = model_input["object_mask"].cuda()
-                ground_truth["rgb"] = ground_truth["rgb"].cuda()
-
-                if self.train_cameras:
-                    pose_input = self.pose_vecs(indices.cuda())
-                    model_input['pose'] = pose_input
-                else:
-                    model_input['pose'] = model_input['pose'].cuda()
-
-                model_outputs = self.model(model_input)
-                loss_output = self.loss(model_outputs, ground_truth)
-
-                loss = loss_output['loss']
-
-                self.optimizer.zero_grad()
-                if self.train_cameras:
-                    self.optimizer_cam.zero_grad()
-                loss.backward()
-                # Clip gradients to avoid gradient explosion and OOM error -- ommit
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(),max_norm=1.0)
-                # Step optimizer and scheduler after printing losses 
-                self.optimizer.step()
-                if self.train_cameras:
-                    self.optimizer_cam.step()
-                
-                print(
-                    '{0} [{1}] ({2}/{3}): loss = {4}, rgb_loss = {5}, eikonal_loss = {6}, mask_loss = {7}, alpha = {8}, lr = {9}'
-                        .format(self.expname, epoch, data_index, self.n_batches, loss.item(),
-                                loss_output['rgb_loss'].item(),
-                                loss_output['eikonal_loss'].item(),
-                                loss_output['mask_loss'].item(),
-                                self.loss.alpha,
-                                self.scheduler.get_lr()[0]))
-            # Append losses buffer with the current loss [rgh_loss, eikonal_loss, mask_loss] accumulated over the batchs
-                losses.append(loss.detach()) 
-            if epoch % (self.eval_epochs + 1) == 0:
-                if self.validation_slope_print:
-                    self.validation_loss_slope(losses,epoch)
-                if self.calc_image_similarity:
-                    self.calc_image_similarity_metrics(model_outputs['rgb_values'],ground_truth['rgb'].cuda(),epoch)
-            self.writer.add_scalar('Loss/loss',loss.item(), epoch)
-            self.writer.add_scalar('Loss/color_loss', loss_output['rgb_loss'].item(),  epoch)
-            self.writer.add_scalar('Loss/eikonal_loss', loss_output['eikonal_loss'].item(),  epoch)
-            self.writer.add_scalar('Loss/mask_loss',loss_output['mask_loss'].item(),  epoch)
-            self.clear_gpu_memory()
-            self.scheduler.step()
-        self.writer.close()
     def clear_gpu_memory(self):
         import gc
-        torch.cuda.empty_cache()
         gc.collect()
+        empty_cache()
     """
         During Training - Compute the validation slope
     """
@@ -353,8 +342,7 @@ class IDRTrainRunner():
             num_losses_per_epoch = len(loss_list) // (num_epochs)
             # arange steps in order to equal the number of epochs in length 
             steps = np.arange(curr_epoch-num_epochs,curr_epoch)
-            losses = [losses.detach().cpu().numpy() for losses in loss_list]
-            reshaped_losses = np.reshape(losses, (num_epochs, num_losses_per_epoch))
+            reshaped_losses = np.reshape(loss_list, (num_epochs, num_losses_per_epoch))
             # Calculate the mean loss for each epoch
             mean_losses = np.mean(reshaped_losses, axis=1)
             plt.figure()

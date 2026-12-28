@@ -20,7 +20,6 @@ from model.embeddings.Sine import *
 from model.embeddings.style_Attention.styleMod import StyleAttention,StyleModulation
 # from model.embeddings.style_Attention.multihead_attention import MultiHeadAttentionModule
 
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 class FourierFilterBanks(nn.Module):
 
     def __init__(self, GridEncoderNetConfig,freq_enc_type,has_out,bound,layers_type,style_modulation=False):
@@ -41,7 +40,7 @@ class FourierFilterBanks(nn.Module):
                                                 self.n_levels, self.max_points_per_level,
                                                 GridEncoderNetConfig['log2_hashmap_size'],
                                                 GridEncoderNetConfig['base_resolution'],
-                                                GridEncoderNetConfig['desired_resolution']).to(device)
+                                                GridEncoderNetConfig['desired_resolution'])
         
         "Fourier Features Network -> Frequency Encoding"
         ff_enc_list = []
@@ -68,7 +67,7 @@ class FourierFilterBanks(nn.Module):
         else:
             nffb_lin_dims = [self.num_inputs] + [2*ff_enc_list[-1].embeddings_dim]*(self.grid_levels-1)
         self.nffb_lin_dims = nffb_lin_dims
-        self.ff_enc = nn.Sequential(*ff_enc_list).to(device)
+        self.ff_enc = nn.Sequential(*ff_enc_list)
         """ The Low - Frequency MLP part """
         self.n_nffb_layers = len(nffb_lin_dims)
         print(f"FFB Encoder Fourier Grid Filters: {self.n_nffb_layers}")

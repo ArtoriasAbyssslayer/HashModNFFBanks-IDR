@@ -1,8 +1,7 @@
-import sys
-sys.path.append('../code')
 import argparse
-import GPUtil
 import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from pyhocon import ConfigFactory
 import torch
 import numpy as np
@@ -12,6 +11,7 @@ from scipy.interpolate import CubicSpline
 import utils.general as utils
 import utils.plots as plt
 from utils import rend_util
+from utils.device import empty_cache, select_hardware
 import warnings
 
 def evaluate(**kwargs):
@@ -27,8 +27,8 @@ def evaluate(**kwargs):
     geometry_id = kwargs['geometry_id']
     appearance_id = kwargs['appearance_id']
     
-    geometry_folder = os.path.join('../', kwargs['exps_folder_name'], expname + embedtype + '_{0}'.format(geometry_id))
-    appearance_folder = os.path.join('../', kwargs['exps_folder_name'], expname + embedtype + '_{0}'.format(appearance_id)) 
+    geometry_folder = os.path.join(utils.PROJECT_ROOT, kwargs['exps_folder_name'], expname + embedtype + '_{0}'.format(geometry_id))
+    appearance_folder = os.path.join(utils.PROJECT_ROOT, kwargs['exps_folder_name'], expname + embedtype + '_{0}'.format(appearance_id)) 
     print('Geometry folder: ', geometry_folder)
     print('Appearance folder: ', appearance_folder)
     
@@ -63,27 +63,26 @@ def evaluate(**kwargs):
 
     
 
-    utils.mkdir_ifnotexists(os.path.join('../', evals_folder_name))
+    utils.mkdir_ifnotexists(os.path.join(utils.PROJECT_ROOT, evals_folder_name))
     expdir_geometry = geometry_folder
     expdir_appearance = appearance_folder
-    evaldir = os.path.join('../', evals_folder_name, expname + embedtype + '_{0}_{1}'.format(geometry_id, appearance_id))
+    evaldir = os.path.join(utils.PROJECT_ROOT, evals_folder_name, expname + embedtype + '_{0}_{1}'.format(geometry_id, appearance_id))
     utils.mkdir_ifnotexists(evaldir)
 
+    device = select_hardware(kwargs.get('gpu', 'auto')).device
     model = utils.get_class(conf.get_string('train.model_class'))(conf=conf.get_config('model'))
-    if torch.cuda.is_available():
-        model.cuda()
+    model.to(device)
 
     # Load geometry network model
     old_checkpnts_dir = os.path.join(expdir_geometry, timestamp_geometry, 'checkpoints')
-    saved_model_state = torch.load(os.path.join(old_checkpnts_dir, 'ModelParameters', checkpoint + ".pth"))
+    saved_model_state = torch.load(os.path.join(old_checkpnts_dir, 'ModelParameters', checkpoint + ".pth"), map_location=device)
     model.load_state_dict(saved_model_state["model_state_dict"])
 
     # Load rendering network model
     model_fake = utils.get_class(conf.get_string('train.model_class'))(conf=conf.get_config('model'))
-    if torch.cuda.is_available():
-        model_fake.cuda()
+    model_fake.to(device)
     old_checkpnts_dir = os.path.join(expdir_appearance, timestamp_appearance, 'checkpoints')
-    saved_model_state = torch.load(os.path.join(old_checkpnts_dir, 'ModelParameters', checkpoint + ".pth"))
+    saved_model_state = torch.load(os.path.join(old_checkpnts_dir, 'ModelParameters', checkpoint + ".pth"), map_location=device)
     model_fake.load_state_dict(saved_model_state["model_state_dict"])
 
     model.rendering_network = model_fake.rendering_network
@@ -105,7 +104,7 @@ def evaluate(**kwargs):
 
     model.eval()
 
-    gt_pose = eval_dataset.get_gt_pose(scaled=True).cuda()
+    gt_pose = eval_dataset.get_gt_pose(scaled=True).to(device)
     gt_quat = rend_util.rot_to_quat(gt_pose[:, :3, :3])
     gt_pose_vec = torch.cat([gt_quat, gt_pose[:, :3, 3]], 1)
 
@@ -124,7 +123,7 @@ def evaluate(**kwargs):
     q_new = CubicSpline(t_in, pose[:, :4].detach().cpu().numpy(), bc_type='periodic')
     q_new = q_new(t_out)
     q_new = q_new / np.linalg.norm(q_new, 2, 1)[:, None]
-    q_new = torch.from_numpy(q_new).cuda().float()
+    q_new = torch.from_numpy(q_new).to(device).float()
 
     images_dir = '{0}/novel_views_rendering'.format(evaldir)
     utils.mkdir_ifnotexists(images_dir)
@@ -136,14 +135,14 @@ def evaluate(**kwargs):
         new_q = new_q.unsqueeze(0)
         new_t = -rend_util.quat_to_rot(new_q)[:, :, 2] * scale
 
-        new_p = torch.eye(4).float().cuda().unsqueeze(0)
+        new_p = torch.eye(4).float().to(device).unsqueeze(0)
         new_p[:, :3, :3] = rend_util.quat_to_rot(new_q)
         new_p[:, :3, 3] = new_t
 
         sample = {
-            "object_mask": torch.zeros_like(model_input['object_mask']).cuda().bool(),
-            "uv": model_input['uv'].cuda(),
-            "intrinsics": model_input['intrinsics'].cuda(),
+            "object_mask": torch.zeros_like(model_input['object_mask']).to(device).bool(),
+            "uv": model_input['uv'].to(device),
+            "intrinsics": model_input['intrinsics'].to(device),
             "pose": new_p
         }
 
@@ -167,15 +166,12 @@ def evaluate(**kwargs):
         img.save('{0}/eval_{1}.png'.format(images_dir,'%03d' % i))
 def clear_gpu_memory():
         import gc
-        torch.cuda.synchronize(device=torch.device('cuda'))
-        torch.cuda.empty_cache()
         gc.collect()
+        empty_cache()
 
 if __name__ == '__main__':
     warnings.filterwarnings("ignore", category=UserWarning, module="asset.symbol")
     # Set environment variables for consistent behavior
-    os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
-    os.environ["TORCH_USE_CUDA_DSA"] = "1"
     os.environ['TF_ENABLE_ONEDNN_OPTS'] = '0'  
     os.environ['TF_CPP_MIN_LOG_LEVEL'] = '1' 
     parser = argparse.ArgumentParser()
@@ -183,19 +179,11 @@ if __name__ == '__main__':
     parser.add_argument('--gpu', type=str, default='auto', help='GPU to use [default: GPU auto]')
     parser.add_argument('--geometry_id', type=int, default=114, help='The scan id of the learned geometry.')
     parser.add_argument('--appearance_id', type=int, default=65, help='The scan id of the learned appearance.')
-    parser.add_argument('--embedding_net_type', type=str, default=None, help='The type of embedding network.')
+    parser.add_argument('--embedding_net_type', type=str, default='', help='The type of embedding network.')
     opt = parser.parse_args()
 
-    if opt.gpu == "auto":
-        deviceIDs = GPUtil.getAvailable(order='memory', limit=1, maxLoad=0.5, maxMemory=0.5, includeNan=False, excludeID=[], excludeUUID=[])
-        gpu = deviceIDs[0]
-    else:
-        gpu = opt.gpu
-
-    if (not gpu == 'ignore'):
-        os.environ["CUDA_VISIBLE_DEVICES"] = '{0}'.format(gpu)
-
     evaluate(conf=opt.conf,
+             gpu=opt.gpu,
              exps_folder_name='exps',
              evals_folder_name='evals_disentanglement',
              geometry_id=opt.geometry_id,

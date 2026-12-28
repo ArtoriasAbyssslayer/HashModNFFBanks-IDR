@@ -12,7 +12,7 @@ class IDRLoss(nn.Module):
 
     def get_rgb_loss(self,rgb_values, rgb_gt, network_object_mask, object_mask):
         if (network_object_mask & object_mask).sum() == 0:
-            return torch.tensor(0.0).cuda().float()
+            return rgb_values.new_zeros(())
 
         rgb_values = rgb_values[network_object_mask & object_mask]
         rgb_gt = rgb_gt.reshape(-1, 3)[network_object_mask & object_mask]
@@ -21,7 +21,7 @@ class IDRLoss(nn.Module):
         return rgb_loss
     def get_rgb_mape_loss(self, rgb_values, rgb_gt, network_object_mask, object_mask):
         if (network_object_mask & object_mask).sum() == 0:
-            return torch.tensor(0.0).cuda().float()
+            return rgb_values.new_zeros(())
 
         rgb_values = rgb_values[network_object_mask & object_mask]
         rgb_gt = rgb_gt.reshape(-1, 3)[network_object_mask & object_mask]
@@ -34,7 +34,7 @@ class IDRLoss(nn.Module):
 
     def get_eikonal_loss(self, grad_theta):
         if grad_theta.shape[0] == 0:
-            return torch.tensor(0.0).cuda().float()
+            return grad_theta.new_zeros(())
 
         eikonal_loss = ((grad_theta.norm(2, dim=1) - 1) ** 2).mean()
         return eikonal_loss
@@ -42,16 +42,14 @@ class IDRLoss(nn.Module):
     def get_mask_loss(self, sdf_output, network_object_mask, object_mask):
         mask = ~(network_object_mask & object_mask)
         if mask.sum() == 0:
-            return torch.tensor(0.0).cuda().float()
+            return sdf_output.new_zeros(())
         sdf_pred = -self.alpha * sdf_output[mask]
         gt = object_mask[mask].float()
         mask_loss = (1 / self.alpha) * F.binary_cross_entropy_with_logits(sdf_pred.squeeze(), gt, reduction='sum') / float(object_mask.shape[0])
         return mask_loss
 
     def forward(self, model_outputs, ground_truth):
-        rgb_gt = ground_truth['rgb']
-        if not rgb_gt.is_cuda:
-            rgb_gt = rgb_gt.cuda()
+        rgb_gt = ground_truth['rgb'].to(model_outputs['rgb_values'].device)
         network_object_mask = model_outputs['network_object_mask']
         object_mask = model_outputs['object_mask']
 
