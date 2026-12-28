@@ -13,20 +13,20 @@ from model.embeddings.style_Attention.style_function import *
     trying to modulate the one based on the other
 
 """
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 class StyleAttention(nn.Module):
-    def __init__(self, d_in=3, feature_vector_size=28):
+    def __init__(self, d_in=3, feature_vector_size=28, corrected=False):
         super().__init__()
+        self.corrected = corrected
         self.d_in = d_in
         self.feature_vector_size = feature_vector_size
-        self.linear_transform = nn.Linear(feature_vector_size, feature_vector_size).to(device=device)
-        self.attention = nn.Linear(d_in, 1).to(device=device)
+        self.linear_transform = nn.Linear(feature_vector_size, feature_vector_size)
+        self.attention = nn.Linear(d_in, 1)
         
         # Fix: Use LayerNorm instead of InstanceNorm1d (moreappropriate for features)
-        self.norm = nn.LayerNorm(feature_vector_size, elementwise_affine=False).to(device=device)
+        self.norm = nn.LayerNorm(feature_vector_size, elementwise_affine=False)
         
         # Alternative fix if you must use InstanceNorm1d:
-        # self.norm = nn.InstanceNorm1d(num_features=feature_vector_size, affine=False).to(device=device)
+        # self.norm = nn.InstanceNorm1d(num_features=feature_vector_size, affine=False)
         
     def forward(self, content, style):
         # Content is the original 3D coordinate Vector
@@ -36,6 +36,10 @@ class StyleAttention(nn.Module):
         
         modulated_features = self.linear_transform(style_features)
         attention_weights = self.attention(content_features)
+        if self.corrected:
+            # weigh after normalising, which would divide the weight out again
+            return torch.sigmoid(attention_weights) * self.norm(modulated_features)
+        # Thesis behaviour: a softmax over one value is always 1, so the point has no influence
         attention_weights = F.softmax(attention_weights, dim=1)
         weighted_features = attention_weights * modulated_features
         
@@ -56,10 +60,10 @@ class StyleModulation(nn.Module):
         self.multires_levels = multires_levels
         self.feature_vector_size = feature_vector_size
 
-        self.linear_transform = nn.Linear(feature_vector_size, feature_vector_size).to(device=device)
-        self.attention = nn.Linear(feature_vector_size, 1).to(device=device)
+        self.linear_transform = nn.Linear(feature_vector_size, feature_vector_size)
+        self.attention = nn.Linear(feature_vector_size, 1)
 
-        self.norm = nn.InstanceNorm1d(affine=False).to(device=device)
+        self.norm = nn.InstanceNorm1d(affine=False)
 
     def forward(self, content, style):
         # Set the multires_levels to 1, since the content and style feature vectors are in a single resolution level

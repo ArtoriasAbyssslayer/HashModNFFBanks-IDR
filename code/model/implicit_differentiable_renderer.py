@@ -5,6 +5,7 @@ import numpy as np
 from utils import rend_util
 from model.embeddings.frequency_enc import get_embedder,SHEncoder
 from model.custom_embedder_decoder import Custom_Embedding_Network
+from model.embeddings.hashGridEmbedding import _HashGridMLP
 from model.ray_tracing import RayTracing
 from model.sample_network import SampleNetwork
 from model.density_net import LaplaceDensity
@@ -25,7 +26,8 @@ class ImplicitNetwork(nn.Module):
             max_points_per_entry=2,
             base_resolution=64,
             desired_resolution=None,
-            bound:float=1.0
+            bound:float=1.0,
+            nffb_corrected=False
     ):
         super(ImplicitNetwork,self).__init__()
         dims = [d_in] + dims + [d_out + feature_vector_size]
@@ -44,7 +46,8 @@ class ImplicitNetwork(nn.Module):
                                                     max_points_per_entry=max_points_per_entry,
                                                     base_resolution=base_resolution,
                                                     desired_resolution=desired_resolution,
-                                                    bound=bound)
+                                                    bound=bound,
+                                                    nffb_corrected=nffb_corrected)
                 embed_fn, input_ch = self.embed_model.forward, self.embed_model.embeddings_dim
                 self.embed_fn = embed_fn
                 dims[0] = input_ch    
@@ -142,6 +145,7 @@ class RenderingNetwork(nn.Module):
             weight_norm=True,
             multires_view=0,
             viewdirs_embed_type='NerfPos',
+            nffb_corrected=False,
     ):
         super(RenderingNetwork,self).__init__()
         self.feature_vector_size = feature_vector_size
@@ -184,7 +188,8 @@ class RenderingNetwork(nn.Module):
                                                            log2_max_hash_size=multires_view-1,
                                                            base_resolution=16,
                                                            desired_resolution=512,
-                                                           bound=1.0)
+                                                           bound=1.0,
+                                                           nffb_corrected=nffb_corrected)
                     self.embedview_fn, input_ch = self.embed_model.forward, self.embed_model.embeddings_dim
                     dims[0] += (input_ch - d_in)
         else:
@@ -231,15 +236,20 @@ class IDRNetwork(nn.Module):
     def __init__(self, conf):
         super(IDRNetwork,self).__init__()
         self.feature_vector_size = conf.get_int('feature_vector_size')
+        corrected = {'nffb_corrected': conf.get_bool('nffb_corrected', default=False)}
         if conf.get_config('embedding_network') is not None:
             implicit_network_kwargs = conf.get_config('implicit_network')
             embedding_network_kwargs = conf.get_config('embedding_network')
             IDRNetInputEmbed_conf = {**implicit_network_kwargs, **embedding_network_kwargs}
-            self.implicit_network = ImplicitNetwork(self.feature_vector_size,**IDRNetInputEmbed_conf)
-            self.rendering_network = RenderingNetwork(self.feature_vector_size, **conf.get_config('rendering_network'))
+            self.implicit_network = ImplicitNetwork(self.feature_vector_size,**IDRNetInputEmbed_conf, **corrected)
+            self.rendering_network = RenderingNetwork(self.feature_vector_size, **conf.get_config('rendering_network'), **corrected)
         else:
-            self.implicit_network = ImplicitNetwork(self.feature_vector_size, **conf.get_config('implicit_network'))
-            self.rendering_network = RenderingNetwork(self.feature_vector_size, **conf.get_config('rendering_network'))
+            self.implicit_network = ImplicitNetwork(self.feature_vector_size, **conf.get_config('implicit_network'), **corrected)
+            self.rendering_network = RenderingNetwork(self.feature_vector_size, **conf.get_config('rendering_network'), **corrected)
+        # Off unless the config asks for it, so thesis configs reproduce their results
+        for module in self.modules():
+            if isinstance(module, _HashGridMLP):
+                module.interpolate = conf.get_bool('hash_interpolation', default=False)
         self.ray_tracer = RayTracing(**conf.get_config('ray_tracer'))
         self.sample_network = SampleNetwork()
         self.object_bounding_sphere = conf.get_float('ray_tracer.object_bounding_sphere')
@@ -281,7 +291,7 @@ class IDRNetwork(nn.Module):
             # Sample points for the eikonal loss
             eik_bounding_box = self.object_bounding_sphere
             n_eik_points = batch_size * num_pixels // 2
-            eikonal_points = torch.empty(n_eik_points, 3).uniform_(-eik_bounding_box, eik_bounding_box).cuda()
+            eikonal_points = torch.empty(n_eik_points, 3).uniform_(-eik_bounding_box, eik_bounding_box).to(points.device)
             eikonal_pixel_points = points.clone()
             eikonal_pixel_points = eikonal_pixel_points.detach()
             eikonal_points = torch.cat([eikonal_points, eikonal_pixel_points], 0)
@@ -311,10 +321,7 @@ class IDRNetwork(nn.Module):
 
         view = -ray_dirs[surface_mask]
 
-        # rgb_values = torch.ones_like(points).float().cuda()
-        # if differentiable_surface_points.shape[0] > 0:
-        #     rgb_values[surface_mask] = self.get_rbg_value(differentiable_surface_points, view)
-        rgb_values = torch.ones_like(points).float().cuda()
+        rgb_values = torch.ones_like(points)
         if differentiable_surface_points.shape[0] > 0:
             try:
                 rgb_vals = self.get_rbg_value(differentiable_surface_points, view)

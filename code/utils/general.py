@@ -2,9 +2,11 @@ import os
 from glob import glob
 import torch
 
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 def mkdir_ifnotexists(directory):
     if not os.path.exists(directory):
-        os.mkdir(directory)
+        os.makedirs(directory, exist_ok=True)
 
 def get_class(kls):
     parts = kls.split('.')
@@ -22,12 +24,12 @@ def glob_imgs(path):
 
 def split_input(model_input, total_pixels):
     '''
-     Split the input to fit Cuda memory for large resolution.
-     Can decrease the value of n_pixels in case of cuda out of memory error.
+     Split the input to fit GPU memory for large resolution.
+     Can decrease the value of n_pixels in case of an out of memory error.
      '''
     n_pixels = 10000
     split = []
-    for i, indx in enumerate(torch.split(torch.arange(total_pixels).cuda(), n_pixels, dim=0)):
+    for i, indx in enumerate(torch.split(torch.arange(total_pixels, device=model_input['uv'].device), n_pixels, dim=0)):
         data = model_input.copy()
         data['uv'] = torch.index_select(model_input['uv'], 1, indx)
         data['object_mask'] = torch.index_select(model_input['object_mask'], 1, indx)

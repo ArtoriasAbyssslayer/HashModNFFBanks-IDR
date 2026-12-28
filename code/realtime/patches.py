@@ -217,7 +217,7 @@ class RealTimeTrainingPatcher:
                 trainer._realtime_renderer = RealTimeIDRRenderer(
                     config=config,
                     model=trainer.model,
-                    device=f'cuda:{trainer.GPU_INDEX}' if hasattr(trainer, 'GPU_INDEX') else 'cuda'
+                    device=str(trainer.device)
                 )
                 
                 from realtime.camera_controls import InstantNGPCamera

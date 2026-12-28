@@ -18,7 +18,7 @@ def plot(model, indices, model_outputs ,pose, rgb_gt, path, epoch, img_res, plot
     rgb_eval = model_outputs['rgb_values']
     rgb_eval = rgb_eval.reshape(batch_size, num_samples, 3)
 
-    depth = torch.ones(batch_size * num_samples).cuda().float() * max_depth
+    depth = torch.ones(batch_size * num_samples, device=points.device) * max_depth
     depth[network_object_mask] = rend_util.get_depth(points, pose).reshape(-1)[network_object_mask]
     depth = depth.reshape(batch_size, num_samples, 1)
     network_object_mask = network_object_mask.reshape(batch_size,-1)
@@ -37,7 +37,8 @@ def plot(model, indices, model_outputs ,pose, rgb_gt, path, epoch, img_res, plot
     surface_traces = get_surface_trace(path=path,
                                        epoch=epoch,
                                        sdf=lambda x: model.implicit_network(x)[:, 0],
-                                       resolution=resolution
+                                       resolution=resolution,
+                                       device=points.device
                                        )
     data.append(surface_traces[0])
 
@@ -109,8 +110,8 @@ def get_3D_quiver_trace(points, directions, color='#bd1540', name=''):
 
     return trace
 
-def get_surface_trace(path, epoch, sdf, resolution=100, return_mesh=False):
-    grid = get_grid_uniform(resolution)
+def get_surface_trace(path, epoch, sdf, resolution=100, return_mesh=False, device='cpu'):
+    grid = get_grid_uniform(resolution, device)
     points = grid['grid_points']
 
     z = []
@@ -122,10 +123,8 @@ def get_surface_trace(path, epoch, sdf, resolution=100, return_mesh=False):
 
         z = z.astype(np.float32)
 
-        # FIXED: Corrected the volume reshaping and transposition
-        # The original had: .transpose([1, 0, 2]) which was causing incorrect orientation
         verts, faces, normals, values = measure.marching_cubes(
-            volume=z.reshape(resolution, resolution, resolution),  # Keep original XYZ order
+            volume=z.reshape(resolution, resolution, resolution).transpose([1, 0, 2]),  # np.meshgrid orders the grid (y, x, z)
             level=0,
             spacing=(grid['xyz'][0][1] - grid['xyz'][0][0],
                      grid['xyz'][1][1] - grid['xyz'][1][0],
@@ -199,9 +198,9 @@ def sdf_chunked_gpu(points, model, model_input=None, pose_vecs=None, indices=Non
 
 
 
-def get_surface_high_res_mesh(sdf, resolution=100):
+def get_surface_high_res_mesh(sdf, resolution=100, device='cpu'):
     # get low res mesh to sample point cloud
-    grid = get_grid_uniform(resolution)
+    grid = get_grid_uniform(resolution, device)
     z = []
     points = grid['grid_points']
 
@@ -211,10 +210,8 @@ def get_surface_high_res_mesh(sdf, resolution=100):
 
     z = z.astype(np.float32)
 
-    # FIXED: Corrected the volume reshaping and transposition
-    # The original had: .transpose([1, 0, 2]) which was causing incorrect orientation
     verts, faces, normals, values = measure.marching_cubes(
-        volume=z.reshape(resolution, resolution, resolution),  # Keep original XYZ order
+        volume=z.reshape(resolution, resolution, resolution).transpose([1, 0, 2]),  # np.meshgrid orders the grid (y, x, z)
         level=0,
         spacing=(grid['xyz'][0][1] - grid['xyz'][0][0],
                     grid['xyz'][1][1] - grid['xyz'][1][0],
@@ -228,7 +225,7 @@ def get_surface_high_res_mesh(sdf, resolution=100):
     mesh_low_res = components[areas.argmax()]
 
     recon_pc = trimesh.sample.sample_surface(mesh_low_res, 10000)[0]
-    recon_pc = torch.from_numpy(recon_pc).float().cuda()
+    recon_pc = torch.from_numpy(recon_pc).float().to(device)
 
     # Center and align the recon pc
     s_mean = recon_pc.mean(dim=0)
@@ -237,11 +234,11 @@ def get_surface_high_res_mesh(sdf, resolution=100):
     eigenvalues, eigenvectors = torch.linalg.eig(s_cov)
     vecs = eigenvectors.real.transpose(0, 1)
     if torch.det(vecs) < 0:
-        vecs = torch.mm(torch.tensor([[1, 0, 0], [0, 0, 1], [0, 1, 0]]).cuda().float(), vecs)
+        vecs = torch.mm(torch.tensor([[1., 0., 0.], [0., 0., 1.], [0., 1., 0.]], device=device), vecs)
     helper = torch.bmm(vecs.unsqueeze(0).repeat(recon_pc.shape[0], 1, 1),
                        (recon_pc - s_mean).unsqueeze(-1)).squeeze()
 
-    grid_aligned = get_grid(helper.cpu(), resolution)
+    grid_aligned = get_grid(helper.cpu(), resolution, device)
 
     grid_points = grid_aligned['grid_points']
     g = []
@@ -273,7 +270,7 @@ def get_surface_high_res_mesh(sdf, resolution=100):
                     grid_aligned['xyz'][1][1] - grid_aligned['xyz'][1][0],
                     grid_aligned['xyz'][2][1] - grid_aligned['xyz'][2][0]))
 
-        verts = torch.from_numpy(verts).cuda().float()
+        verts = torch.from_numpy(verts.copy()).float().to(device)
         verts = torch.bmm(vecs.unsqueeze(0).repeat(verts.shape[0], 1, 1).transpose(1, 2),
                 verts.unsqueeze(-1)).squeeze()
         verts = (verts + grid_points[0]).cpu().numpy()
@@ -283,7 +280,7 @@ def get_surface_high_res_mesh(sdf, resolution=100):
     return meshexport
 
 
-def get_grid_uniform(resolution):
+def get_grid_uniform(resolution, device='cpu'):
     x = np.linspace(-1.0, 1.0, resolution)
     y = x
     z = x
@@ -291,12 +288,12 @@ def get_grid_uniform(resolution):
     xx, yy, zz = np.meshgrid(x, y, z)
     grid_points = torch.tensor(np.vstack([xx.ravel(), yy.ravel(), zz.ravel()]).T, dtype=torch.float)
 
-    return {"grid_points": grid_points.cuda(),
+    return {"grid_points": grid_points.to(device),
             "shortest_axis_length": 2.0,
             "xyz": [x, y, z],
             "shortest_axis_index": 0}
 
-def get_grid(points, resolution):
+def get_grid(points, resolution, device='cpu'):
     eps = 0.2
     input_min = torch.min(points, dim=0)[0].squeeze().numpy()
     input_max = torch.max(points, dim=0)[0].squeeze().numpy()
@@ -323,7 +320,7 @@ def get_grid(points, resolution):
         y = np.arange(input_min[1] - eps, input_max[1] + length / (z.shape[0] - 1) + eps, length / (z.shape[0] - 1))
 
     xx, yy, zz = np.meshgrid(x, y, z)
-    grid_points = torch.tensor(np.vstack([xx.ravel(), yy.ravel(), zz.ravel()]).T, dtype=torch.float).cuda()
+    grid_points = torch.tensor(np.vstack([xx.ravel(), yy.ravel(), zz.ravel()]).T, dtype=torch.float, device=device)
     return {"grid_points": grid_points,
             "shortest_axis_length": length,
             "xyz": [x, y, z],
@@ -344,7 +341,7 @@ def plot_depth_maps(depth_maps, path, epoch, plot_nrow, img_res):
     img.save('{0}/depth_{1}.png'.format(path, epoch))
 
 def plot_images(rgb_points, ground_true, path, epoch, plot_nrow, img_res):
-    ground_true = (ground_true.cuda() + 1.) / 2.
+    ground_true = (ground_true.to(rgb_points.device) + 1.) / 2.
     rgb_points = (rgb_points + 1. ) / 2.
 
     output_vs_gt = torch.cat((rgb_points, ground_true), dim=0)

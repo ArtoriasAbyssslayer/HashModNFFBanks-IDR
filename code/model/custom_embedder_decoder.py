@@ -1,16 +1,35 @@
 import torch
 import torch.nn as nn
-import numpy as np 
+import importlib
 from model.embeddings.hashGridEmbedding import MultiResHashGridMLP
 from model.embeddings.frequency_enc import *
 from model.embeddings.nffb3d import FourierFilterBanks
-# TinyCudaNN implementation of HashGrid Encoder and NFFB
-#from model.embeddings.tcnn_src.hashGridEncoderTcnn import MultiResHashGridEncoderTcnn as MRHashGridEncTcnn
-#from model.embeddings.tcnn_src.FFB_encoder import FFBEncoder as FFB_encoder
-#from model.embeddings.permutohedral_encoder.permuto_enc import PermutohedralEncoderIDROptimized as PermutohedralEncoder
+
+# Encoders built on CUDA kernels (tinycudann, permutohedral_encoding, our own .cu files).
+# They are imported only when a config asks for one, so everything else runs without them.
+# name: (module, class, kwargs key, alternative that runs on any hardware)
+NVIDIA_EMBEDDERS = {
+    'HashGridTcnn': ('model.embeddings.tcnn_src.hashGridEncoderTcnn', 'MultiResHashGridEncoderTcnn', 'hashGridEncoderTcnn', 'HashGrid'),
+    'FFBTcnn': ('model.embeddings.tcnn_src.FFB_encoder', 'FFBEncoder', 'FFB_TCNN', 'StyleModNFFB'),
+    'HashGridCUDA': ('model.embeddings.hash_encoder.hashgridencoder', 'MultiResolutionHashEncoderCUDA', 'MultiResHashEncoderCUDA', 'HashGrid'),
+    'PermutohedralEncoder': ('model.embeddings.permutohedral_encoder.permuto_enc', 'PermutohedralEncoderIDROptimized', 'PermutohedralEncoder', 'HashGrid'),
+}
+# Spellings used by some of the config files
+EMBEDDER_ALIASES = {'HashGridCuda': 'HashGridCUDA', 'PositionalEncoding': 'NerfPos'}
+
+
+def load_nvidia_embedder(embed_type):
+    module, class_name, kwargs_key, alternative = NVIDIA_EMBEDDERS[embed_type]
+    try:
+        return getattr(importlib.import_module(module), class_name), kwargs_key
+    except Exception as error:  # missing package, missing compiler or no NVIDIA GPU
+        raise RuntimeError(
+            f"embed_type '{embed_type}' needs an NVIDIA GPU and its CUDA extension, which could not be "
+            f"loaded here ({type(error).__name__}: {error}). '{alternative}' is the closest encoder that "
+            f"runs on AMD, NVIDIA and CPU.") from error
+
 
 " --- Define Embedding model selection function and Network Object Initialization ---"
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 class Custom_Embedding_Network(nn.Module):
     """
         This class is responsible for selecting the embedding model and initializing the network object
@@ -18,7 +37,7 @@ class Custom_Embedding_Network(nn.Module):
         * HashGrid parameters are initialized based on Nvidia's implementation of HashGrid Encoding (Neural Graphics Primitives)
         * The neural fourier filter banks models are initialized with the hashgrid parameters and the positional encoding parameters
     """
-    def __init__(self,input_dims,network_dims,embed_type, multires,log2_max_hash_size,max_points_per_entry,base_resolution,desired_resolution,bound):
+    def __init__(self,input_dims,network_dims,embed_type, multires,log2_max_hash_size,max_points_per_entry,base_resolution,desired_resolution,bound,nffb_corrected=False):
         super(Custom_Embedding_Network, self).__init__()
         embed_kwargs = {
             'MultiResHashEncoderCUDA':{
@@ -157,14 +176,17 @@ class Custom_Embedding_Network(nn.Module):
             'NerfPos': (PositionalEncoding, 'positional_encoding'),
             'FourierFeatures':(FourierFeature,'FourierFeature'),
             'StyleModNFFB':(FourierFilterBanks,'StyleModulatedNFFB'),
-            #'HashGridTcnn':(MRHashGridEncTcnn,'hashGridEncoderTcnn'),
-            #'FFBTcnn':(FFB_encoder,'FFB_TCNN'),
-            #'PermutohedralEncoder':(PermutohedralEncoder,'PermutohedralEncoder'),
         }   
-        if embed_type not in embed_models:
-            raise ValueError("Not a valid embedding model type")
-        EmbedderClass, model_key = embed_models[embed_type]
+        embed_type = EMBEDDER_ALIASES.get(embed_type, embed_type)
+        if embed_type in embed_models:
+            EmbedderClass, model_key = embed_models[embed_type]
+        elif embed_type in NVIDIA_EMBEDDERS:
+            EmbedderClass, model_key = load_nvidia_embedder(embed_type)
+        else:
+            raise ValueError(f"Unknown embed_type '{embed_type}'. Choose from {sorted([*embed_models, *NVIDIA_EMBEDDERS])}")
         selected_kwargs = embed_kwargs[model_key]
+        if EmbedderClass is FourierFilterBanks:
+            selected_kwargs['corrected'] = nffb_corrected
         self.embedder_obj = EmbedderClass(**selected_kwargs)
         self.embeddings_dim = self.embedder_obj.embeddings_dim
     # Apply Embedding to the Input
@@ -187,7 +209,7 @@ class Decoder(torch.nn.Module):
             net = net + (torch.nn.Linear(internal_dims[i], internal_dims[i+1], bias=False), torch.nn.ReLU())
             
         net = net + (torch.nn.Linear(internal_dims[hidden-2], output_dims, bias=False),torch.nn.Tanh())
-        self.net = torch.nn.Sequential(*net).to(DEVICE)
+        self.net = torch.nn.Sequential(*net)
 
     def forward(self, p):
         if self.embed_fn is not None:
@@ -201,7 +223,7 @@ class Decoder(torch.nn.Module):
         optimizer = torch.optim.Adam(list(self.parameters()), lr=1e-4)
 
         for i in range(iter):
-            p = torch.rand((1024,3), device='cuda') - 0.5
+            p = torch.rand((1024,3), device=next(self.parameters()).device) - 0.5
             ref_value  = torch.sqrt((p**2).sum(-1)) - 0.3
             output = self(p)
             loss = loss_fn(output[...,0], ref_value)
