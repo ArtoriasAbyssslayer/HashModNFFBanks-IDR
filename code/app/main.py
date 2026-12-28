@@ -11,24 +11,27 @@ from imgui_bundle import hello_imgui, imgui, immapp, implot
 from imgui_bundle import portable_file_dialogs as pfd
 from PIL import Image
 
-from app.session import METHODS, QUALITY, TrainingSession, check_scene
+from app.session import METHODS, QUALITY, PreparationSession, TrainingSession, check_scene
 from app.viewer import MeshViewer, make_texture
 from utils.device import CPU, detect_gpus
+from utils.general import glob_imgs
 
 RED = imgui.ImVec4(0.95, 0.45, 0.40, 1.0)
-GREEN = imgui.ImVec4(0.45, 0.80, 0.50, 1.0)
 THUMBNAILS = 12
 
 
 class Picture:
     """An image file shown as a texture, reloaded when the path changes."""
 
-    def __init__(self, max_side=None):
+    def __init__(self, max_side=None, mask=None):
         self.path, self.texture, self.size, self.max_side = None, None, (1, 1), max_side
+        self.mask = mask  # optional mask file: everything outside it is dimmed
 
     def show(self, path, width, height):
         if path != self.path:
             image = Image.open(path).convert("RGB")
+            if self.mask:
+                image = Image.composite(image, image.point(lambda value: value // 6), Image.open(self.mask).convert("L"))
             if self.max_side:
                 image.thumbnail((self.max_side, self.max_side))
             if self.texture:
@@ -49,20 +52,35 @@ class App:
         self.viewer = MeshViewer()
         self.shown_mesh = None
         self.render = Picture()
-        self.dialog = self.save_dialog = None
+        self.dialog = self.save_dialog = self.photo_dialog = None
+        self.preparation = None
+        self.show_masks = True
         self.notice = ""
         self.open_scene(scene)
 
     def open_scene(self, folder):
         self.scene = folder
         self.images, self.problems = check_scene(folder)
-        self.thumbnails = [(path, Picture(max_side=160)) for path in self.images[:THUMBNAILS]]
+        masks = sorted(glob_imgs(os.path.join(folder, "mask"))) if folder else []
+        matched = len(masks) == len(self.images)
+        self.thumbnails = [(path, Picture(max_side=160), Picture(max_side=160, mask=masks[i] if matched else None))
+                           for i, path in enumerate(self.images[:THUMBNAILS])]
 
     # --- panels
 
     def scene_panel(self):
+        if self.preparation and self.preparation.active:
+            progress = self.preparation.progress or {"fraction": 0, "text": "Starting up"}
+            imgui.text_wrapped(progress["text"])
+            imgui.progress_bar(progress["fraction"], imgui.ImVec2(-1, 0))
+            if imgui.button("Cancel"):
+                self.preparation.stop()
+            return
         busy = bool(self.session and self.session.active)
         imgui.begin_disabled(busy)
+        if imgui.button("Add photos...") and not self.photo_dialog:
+            self.photo_dialog = pfd.select_folder("Folder with photos of one object")
+        imgui.same_line()
         if imgui.button("Open scene folder...") and not self.dialog:
             self.dialog = pfd.select_folder("Scene folder with image, mask and cameras.npz")
         imgui.end_disabled()
@@ -70,19 +88,34 @@ class App:
             if self.dialog.result():
                 self.open_scene(self.dialog.result())
             self.dialog = None
+        if self.photo_dialog and self.photo_dialog.ready():
+            if self.photo_dialog.result():
+                self.preparation = PreparationSession(self.photo_dialog.result())
+            self.photo_dialog = None
+        if self.preparation and self.preparation.state == "failed":
+            imgui.push_style_color(imgui.Col_.text, RED)
+            imgui.text_wrapped(self.preparation.error)
+            imgui.pop_style_color()
         if self.scene:
             imgui.text_wrapped(self.scene)
+        if self.preparation and self.preparation.summary and self.preparation.scene == self.scene:
+            left_out = self.preparation.summary["left_out"]
+            if left_out and imgui.collapsing_header(f"{len(left_out)} photos left out"):
+                for name, reason in left_out.items():
+                    imgui.text_wrapped(f"{name}: {reason}")
         for problem in self.problems:
             imgui.push_style_color(imgui.Col_.text, RED)
             imgui.text_wrapped(problem)
             imgui.pop_style_color()
         if self.images:
             imgui.text(f"{len(self.images)} images")
+            imgui.same_line()
+            _, self.show_masks = imgui.checkbox("Show masks", self.show_masks)
             size = hello_imgui.em_size(5)
-            for index, (path, picture) in enumerate(self.thumbnails):
+            for index, (path, plain, masked) in enumerate(self.thumbnails):
                 if index % 3:
                     imgui.same_line()
-                picture.show(path, size, size)
+                (masked if self.show_masks else plain).show(path, size, size)
 
     def settings_panel(self):
         busy = bool(self.session and self.session.active)
@@ -109,7 +142,7 @@ class App:
                 self.session.stop()
             imgui.end_disabled()
         else:
-            imgui.begin_disabled(bool(self.problems))
+            imgui.begin_disabled(bool(self.problems or (self.preparation and self.preparation.active)))
             if imgui.button("Start training", wide):
                 self.start()
             imgui.end_disabled()
@@ -191,10 +224,16 @@ class App:
     def before_frame(self):
         if self.session:
             self.session.poll()
+        if self.preparation and self.preparation.active:
+            self.preparation.poll()
+            if self.preparation.state == "finished":
+                self.open_scene(self.preparation.scene)
 
     def close(self):
         if self.session and self.session.active:
             self.session.close()
+        if self.preparation and self.preparation.active:
+            self.preparation.close()
 
     def params(self):
         self.thumbnail_large = Picture(max_side=800)

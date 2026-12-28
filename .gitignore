@@ -148,3 +148,9 @@ code/.idea/
 .idea/
 .vscode/launch.json
 .vscode/settings.json
+
+# Downloaded mask model
+/models/
+
+# Scenes prepared from photos by the app
+/scenes/

@@ -1,5 +1,5 @@
-"""Training process started by TrainingSession. Reports JSON lines on stdout, and stops
-when it reads "stop" on stdin or when the window that started it goes away."""
+"""The process behind TrainingSession and PreparationSession. Reports JSON lines on stdout.
+Training stops when "stop" arrives on stdin, and both tasks end when the window goes away."""
 import json
 import os
 import sys
@@ -20,6 +20,16 @@ from utils import plots
 from utils.device import to_device
 
 PREVIEW_SIDE = 160
+
+
+def take_stdin():
+    """The pipe from the window. Libraries that look at standard input while they load would wait
+    forever on a pipe that another thread is reading (pycolmap does on Windows), so they get an empty one."""
+    pipe = os.fdopen(os.dup(0), encoding="utf-8")
+    empty = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(empty, 0)
+    os.close(empty)
+    return pipe
 
 
 def send(kind, **message):
@@ -61,6 +71,9 @@ def write_conf(options, folder):
         CODE_DIR, "confs", "embedder_conf_var", options["conf"], "dtu_fixed_cameras.conf"))
     for key, value in QUALITY[options["quality"]]["conf"].items():
         conf.put(key, value)
+    # The NFFB methods stay as in the thesis: on scan 65 the first corrected version scored worse
+    conf.put("model.hash_interpolation", options.get("hash_interpolation", not options["conf"].startswith("FFB")))
+    conf.put("model.nffb_corrected", options.get("nffb_corrected", False))
     conf.put("train.expname", options["conf"])
     conf.put("dataset", ConfigFactory.from_dict({"data_dir": "", "max_side": QUALITY[options["quality"]]["max_side"]}))
     path = os.path.join(folder, "app.conf")
@@ -69,8 +82,20 @@ def write_conf(options, folder):
     return path
 
 
-def main():
-    options = json.loads(sys.argv[1])
+def prepare(options, window):
+    from app.prepare import prepare_scene
+
+    def end_with_window():
+        window.read()  # returns only when the window is gone
+        os._exit(1)
+
+    threading.Thread(target=end_with_window, daemon=True).start()
+    summary = prepare_scene(options["photos"], options["scene"], max_side=options["max_side"],
+                            report=lambda fraction, text: send("progress", fraction=fraction, text=text))
+    send("summary", value=summary)
+
+
+def train(options, window):
     quality = QUALITY[options["quality"]]
     os.makedirs(options["output"], exist_ok=True)
     shown = {"time": 0.0, "count": 0}
@@ -100,7 +125,7 @@ def main():
     send("hardware", value=str(trainer.hardware))
 
     def wait_for_stop():
-        sys.stdin.readline()  # "stop", or end of file when the window is gone
+        window.readline()  # "stop", or end of file when the window is gone
         trainer.request_stop()
 
     threading.Thread(target=wait_for_stop, daemon=True).start()
@@ -109,9 +134,11 @@ def main():
 
 
 if __name__ == "__main__":
+    task = json.loads(sys.argv[1])
     try:
-        main()
+        {"train": train, "prepare": prepare}[task["task"]](task, take_stdin())
     except Exception as error:
         traceback.print_exc()
-        send("error", value=f"{type(error).__name__}: {error}")
+        known = type(error).__name__ in ("PreparationError", "MaskModelMissing")  # already worded for people
+        send("error", value=str(error) if known else f"{type(error).__name__}: {error}")
         sys.exit(1)

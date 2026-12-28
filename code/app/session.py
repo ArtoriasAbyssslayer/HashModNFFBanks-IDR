@@ -1,9 +1,11 @@
 """Everything the window needs that is not drawing: scene checks, presets and the
-training process. Has no user interface code, so it can be tested or scripted alone.
+worker processes. Has no user interface code, so it can be tested or scripted alone.
 """
 import json
 import os
 import queue
+import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -39,7 +41,7 @@ QUALITY = {
 def check_scene(folder):
     """Return (image paths, list of problems). No problems means it can be trained."""
     if not folder or not os.path.isdir(folder):
-        return [], ["Choose a scene folder."]
+        return [], ["Add photos, or open a scene folder."]
     images = sorted(glob_imgs(os.path.join(folder, "image")))
     masks = glob_imgs(os.path.join(folder, "mask"))
     problems = []
@@ -52,21 +54,23 @@ def check_scene(folder):
     return images, problems
 
 
-class TrainingSession:
-    """One training run in its own process, so a crash or a slow step never freezes the window."""
+def new_scene_folder(photos):
+    """An unused folder under scenes/, named after the photo folder."""
+    name = re.sub(r"[^\w\- ]", "_", os.path.basename(os.path.normpath(photos))) or "scene"
+    folder, number = os.path.join(PROJECT_ROOT, "scenes", name), 2
+    while os.path.exists(folder):
+        folder, number = os.path.join(PROJECT_ROOT, "scenes", f"{name}-{number}"), number + 1
+    return folder
 
-    def __init__(self, scene, method, quality, gpu="auto", output=None, preview_seconds=20, epochs=None):
-        self.output = output or os.path.join(PROJECT_ROOT, "exps", "app")
-        self.history = []  # loss of every step
+
+class WorkerProcess:
+    """A task in its own process, so a crash or a slow step never freezes the window."""
+
+    def __init__(self, options):
         self.progress = None
-        self.preview = None  # latest render, PNG path
-        self.mesh = None  # latest surface, PLY path
-        self.hardware = None
         self.error = None
         self.state = "running"  # running, stopping, stopped, finished, failed
         self.log = []
-        options = dict(scene=scene, conf=METHODS[method], quality=quality, gpu=gpu, output=self.output,
-                       preview_seconds=preview_seconds, epochs=epochs)
         self._events = queue.Queue()
         self._process = subprocess.Popen(
             [sys.executable, "-u", os.path.join(CODE_DIR, "app", "worker.py"), json.dumps(options)],
@@ -84,6 +88,12 @@ class TrainingSession:
     def active(self):
         return self.state in ("running", "stopping")
 
+    def on_message(self, kind, message):
+        if kind == "progress":
+            self.progress = message
+        else:
+            setattr(self, kind, message["value"])
+
     def poll(self):
         """Apply everything the worker has reported. Call once per frame."""
         while True:
@@ -93,22 +103,39 @@ class TrainingSession:
                 return
             if line is None:
                 code = self._process.wait()
-                if code == 0:
-                    self.state = "stopped" if self.state == "stopping" else "finished"
+                if self.state == "stopping":
+                    self.state = "stopped"
+                elif code == 0:
+                    self.state = "finished"
                 else:
                     self.state = "failed"
-                    self.error = self.error or "\n".join(self.log[-5:]) or f"Training ended with code {code}."
+                    self.error = self.error or "\n".join(self.log[-5:]) or f"The task ended with code {code}."
+                self.on_end()
                 return
-            if not line.startswith(MESSAGE_PREFIX):
+            if line.startswith(MESSAGE_PREFIX):
+                message = json.loads(line[len(MESSAGE_PREFIX):])
+                self.on_message(message.pop("kind"), message)
+            else:
                 self.log = (self.log + [line])[-200:]
-                continue
-            message = json.loads(line[len(MESSAGE_PREFIX):])
-            kind = message.pop("kind")
-            if kind == "progress":
-                self.progress = message
-                self.history.append(message["loss"])
-            else:  # hardware, preview, mesh, error
-                setattr(self, kind, message["value"])
+
+    def on_end(self):
+        pass
+
+
+class TrainingSession(WorkerProcess):
+    def __init__(self, scene, method, quality, gpu="auto", output=None, preview_seconds=20, epochs=None):
+        self.output = output or os.path.join(PROJECT_ROOT, "exps", "app")
+        self.history = []  # loss of every step
+        self.preview = None  # latest render, PNG path
+        self.mesh = None  # latest surface, PLY path
+        self.hardware = None
+        super().__init__(dict(task="train", scene=scene, conf=METHODS[method], quality=quality, gpu=gpu,
+                              output=self.output, preview_seconds=preview_seconds, epochs=epochs))
+
+    def on_message(self, kind, message):
+        super().on_message(kind, message)
+        if kind == "progress":
+            self.history.append(message["loss"])
 
     def stop(self):
         """Finish the current step, save a checkpoint and end."""
@@ -128,3 +155,28 @@ class TrainingSession:
         except subprocess.TimeoutExpired:
             self._process.kill()
             self._process.wait()
+
+
+class PreparationSession(WorkerProcess):
+    """Turns a folder of photos into a scene folder. Never writes to the photo folder."""
+
+    def __init__(self, photos, scene=None, max_side=1600):
+        self.scene = scene or new_scene_folder(photos)
+        self.summary = None  # set at the end, see prepare_scene
+        os.makedirs(self.scene)  # fails rather than reuse a folder, so on_end only removes its own
+        super().__init__(dict(task="prepare", photos=photos, scene=self.scene, max_side=max_side))
+
+    def stop(self):
+        """Nothing half-done is worth keeping, so end at once."""
+        if self.state == "running":
+            self.state = "stopping"
+            self._process.kill()
+
+    def close(self):
+        self.stop()
+        self._process.wait()
+        self.on_end()
+
+    def on_end(self):
+        if self.summary is None:
+            shutil.rmtree(self.scene, ignore_errors=True)

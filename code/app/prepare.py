@@ -1,0 +1,206 @@
+"""Turn a folder of photos into a scene that can be trained: scaled images, camera
+positions, object masks and the object's size. Also usable on its own:
+
+    python code/app/prepare.py PHOTOS SCENE
+"""
+import argparse
+import json
+import os
+import shutil
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from app.masks import load_masker
+
+PHOTO_TYPES = (".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp")
+MIN_PHOTOS = 8
+MARGIN = 1.1  # the object fills 1/1.1 of the unit sphere the training looks in
+
+
+class PreparationError(Exception):
+    """Something the user can fix, with a message that says how."""
+
+
+def list_photos(folder):
+    return sorted(name for name in os.listdir(folder) if name.lower().endswith(PHOTO_TYPES) and not name.startswith("."))
+
+
+def scale_photos(source, target, max_side):
+    """Copy the photos at training size. Returns ({copy: photo}, {left out photo:
+    reason}, whether all photos have one size)."""
+    os.makedirs(target)
+    readable, left_out = [], {}
+    for index, name in enumerate(list_photos(source)):
+        try:
+            with Image.open(os.path.join(source, name)) as photo:
+                photo.load()
+                readable.append((index, name, max(photo.size)))
+        except OSError as error:
+            left_out[name] = f"could not be read ({error})"
+    if len(readable) < MIN_PHOTOS:
+        raise PreparationError(f"Only {len(readable)} usable photos. At least {MIN_PHOTOS} are needed, and 30 to 60 work best.")
+    # one factor for all, so photos cropped from the same camera keep the same focal length
+    scale = min(1.0, max_side / max(side for _, _, side in readable))
+    names, sizes = {}, set()
+    for index, name, _ in readable:
+        with Image.open(os.path.join(source, name)) as photo:
+            exif = photo.getexif()
+            # Keep the sensor's own orientation: upright and sideways shots from one
+            # camera then share a size, and camera solving does not need "up".
+            exif.pop(0x0112, None)
+            size = tuple(max(1, round(side * scale)) for side in photo.size)
+            photo = photo.convert("RGB").resize(size, Image.LANCZOS)
+            names[f"{index:06d}.jpg"] = name
+            photo.save(os.path.join(target, f"{index:06d}.jpg"), quality=97, subsampling=0, exif=exif)
+            sizes.add(size)
+    return names, left_out, len(sizes) == 1
+
+
+def solve_cameras(images, work, one_size):
+    """COLMAP: find every photo's position. Returns the undistorted reconstruction and its images."""
+    import pycolmap
+
+    database, sparse, flat = (os.path.join(work, name) for name in ("colmap.db", "sparse", "undistorted"))
+    os.makedirs(sparse)
+    # Photos of one size come from one camera and share its focal length. Otherwise they were
+    # cropped or come from several cameras, so each gets its own.
+    mode = pycolmap.CameraMode.SINGLE if one_size else pycolmap.CameraMode.PER_IMAGE
+    features = pycolmap.FeatureExtractionOptions()
+    features.sift.max_num_features = 4096  # the default 8192 makes matching on the CPU about 4 times slower
+    pycolmap.extract_features(database, images, camera_mode=mode, extraction_options=features)
+    pycolmap.match_exhaustive(database)
+    models = pycolmap.incremental_mapping(database, images, sparse)
+    if not models:
+        raise PreparationError("The camera positions could not be found. Take more photos with at least two thirds overlap, "
+                               "keep the object still and in focus, and avoid shiny or completely plain objects and backgrounds.")
+    best = max(models, key=lambda index: models[index].num_reg_images())
+    options = pycolmap.UndistortCameraOptions()
+    options.blank_pixels = 0  # crop instead of adding black borders
+    pycolmap.undistort_images(flat, os.path.join(sparse, str(best)), images, undistort_options=options)
+    return pycolmap.Reconstruction(os.path.join(flat, "sparse")), os.path.join(flat, "images")
+
+
+def camera_matrices(reconstruction):
+    """{image name: (K, 4x4 world-to-camera)}, with K for pixel centres at whole numbers."""
+    cameras = {}
+    for image in reconstruction.images.values():
+        if not image.has_pose:
+            continue
+        K = np.array(image.camera.calibration_matrix())
+        K[:2, 2] -= 0.5  # COLMAP puts pixel centres at .5
+        pose = image.cam_from_world() if callable(image.cam_from_world) else image.cam_from_world
+        cameras[image.name] = K, np.vstack([pose.matrix(), [0, 0, 0, 1]])
+    return cameras
+
+
+def seen_in_masks(points, cameras, masks):
+    """For each point, the share of cameras facing it whose mask contains it."""
+    hits = np.zeros(len(points))
+    for name, (K, pose) in cameras.items():
+        local = points @ pose[:3, :3].T + pose[:3, 3]
+        front = local[:, 2] > 1e-6
+        pixels = local[front] @ K.T
+        u, v = np.round(pixels[:, :2] / pixels[:, 2:]).astype(np.int64).T
+        height, width = masks[name].shape
+        inside = (u >= 0) & (v >= 0) & (u < width) & (v < height)
+        found = np.zeros(inside.shape, bool)
+        found[inside] = masks[name][v[inside], u[inside]]
+        hits[np.flatnonzero(front)] += found
+    return hits / len(cameras)
+
+
+def object_sphere(points, cameras, masks, agreement=0.9):
+    """Centre and radius of the object: carve the volume all masks agree on, twice."""
+    inliers = points[seen_in_masks(points, cameras, masks) >= agreement]
+    if len(inliers) < 20:
+        raise PreparationError("The masks and camera positions do not agree on one object. Check the masks: the same object should be cut out in every photo.")
+    centre = np.median(inliers, axis=0)
+    # start generously; plain areas of the object have no points
+    radius = 3 * np.percentile(np.linalg.norm(inliers - centre, axis=1), 95)
+    unit = np.stack(np.meshgrid(*[np.linspace(-1, 1, 64)] * 3, indexing="ij"), -1).reshape(-1, 3)
+    for _ in range(2):
+        volume = centre + radius * unit
+        volume = volume[seen_in_masks(volume, cameras, masks) >= agreement]
+        if len(volume) == 0:
+            break
+        low, high = volume.min(0), volume.max(0)
+        centre, step = (low + high) / 2, 2 * radius / 63
+        radius = np.linalg.norm(volume - centre, axis=1).max() + step
+    return centre, radius * MARGIN
+
+
+def write_scene(scene, images, cameras, masks, centre, radius):
+    for folder in ("image", "mask"):
+        os.makedirs(os.path.join(scene, folder), exist_ok=True)
+    scale = np.diag([radius, radius, radius, 1.0])
+    scale[:3, 3] = centre
+    matrices = {}
+    for index, name in enumerate(sorted(cameras)):
+        K, pose = cameras[name]
+        Image.open(os.path.join(images, name)).save(os.path.join(scene, "image", f"{index:06d}.png"))
+        Image.fromarray(masks[name].astype(np.uint8) * 255).save(os.path.join(scene, "mask", f"{index:06d}.png"))
+        K4 = np.eye(4)
+        K4[:3, :3] = K
+        matrices[f"world_mat_{index}"] = K4 @ pose
+        matrices[f"scale_mat_{index}"] = scale
+    # last, because the app treats a scene without it as unfinished
+    np.savez(os.path.join(scene, "cameras.npz"), **matrices)
+
+
+def prepare_scene(photos, scene, masker=None, max_side=1600, report=lambda fraction, text: None):
+    """Returns a summary: how many photos are used and which were left out, with reasons."""
+    if not os.path.isdir(photos):
+        raise PreparationError(f"Photo folder not found: {photos}")
+    if os.path.exists(scene) and os.listdir(scene):
+        raise PreparationError(f"The scene folder is not empty: {scene}")
+    masker = masker or load_masker()
+    work = os.path.join(scene, "work")
+    os.makedirs(work)
+
+    report(0.0, "Scaling photos")
+    scaled = os.path.join(work, "photos")
+    names, left_out, one_size = scale_photos(photos, scaled, max_side)
+    report(0.1, f"Finding camera positions for {len(names)} photos")
+    reconstruction, images = solve_cameras(scaled, work, one_size)
+    cameras = camera_matrices(reconstruction)
+    for copy, name in names.items():
+        if copy not in cameras:
+            left_out[name] = "its camera position could not be found"
+    if len(cameras) < MIN_PHOTOS:
+        raise PreparationError(f"Camera positions were found for only {len(cameras)} of {len(names)} photos. "
+                               "Take more photos with at least two thirds overlap.")
+
+    masks = {}
+    for index, name in enumerate(sorted(cameras)):
+        report(0.6 + 0.35 * index / len(cameras), f"Cutting out the object: photo {index + 1} of {len(cameras)}")
+        masks[name] = masker(np.asarray(Image.open(os.path.join(images, name)).convert("RGB")))
+    report(0.95, "Measuring the object")
+    points = np.array([point.xyz for point in reconstruction.points3D.values()])
+    centre, radius = object_sphere(points, cameras, masks)
+    write_scene(scene, images, cameras, masks, centre, radius)
+    summary = {"photos": os.path.abspath(photos), "used": len(cameras), "left_out": left_out}
+    with open(os.path.join(scene, "preparation.json"), "w", encoding="utf-8") as file:
+        json.dump(summary, file, indent=2)
+    shutil.rmtree(work, ignore_errors=True)
+    report(1.0, f"Ready: {len(cameras)} photos")
+    return summary
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("photos")
+    parser.add_argument("scene")
+    parser.add_argument("--max_side", type=int, default=1600)
+    a = parser.parse_args()
+    try:
+        result = prepare_scene(a.photos, a.scene, max_side=a.max_side,
+                               report=lambda fraction, text: print(f"{fraction:4.0%} {text}", flush=True))
+    except PreparationError as error:
+        sys.exit(str(error))
+    for name, reason in result["left_out"].items():
+        print(f"Left out {name}: {reason}")

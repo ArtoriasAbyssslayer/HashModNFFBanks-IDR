@@ -20,6 +20,9 @@ torchmetrics
 # tests
 pytest
 
-# app window
+# app window and photo preparation (on Linux use onnxruntime instead)
 imgui-bundle>=1.92
 PyOpenGL
+pycolmap>=4.0
+onnxruntime-directml; sys_platform == "win32"
+onnxruntime; sys_platform != "win32"

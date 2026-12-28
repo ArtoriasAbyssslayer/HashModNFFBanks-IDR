@@ -53,9 +53,17 @@ To train on a scene folder anywhere on disk (with `image/`, `mask/` and `cameras
 ```
 python code/app/main.py
 ```
-Open a scene folder, press Start training, and watch the loss, a render and the 3D surface update. The mesh can be exported as PLY.
-The folder must already contain `image/`, `mask/` and `cameras.npz`; images are scaled automatically.
-Runs are saved in `exps/app`.
+Choose **Add photos** for a folder of photos of one object: they are scaled, the camera positions are found and the object is
+cut out of each photo. The result is saved in `scenes/`, and the photo folder is never changed. 30 to 60 sharp, overlapping photos work best.
+Or choose **Open scene folder** for a folder that already has `image/`, `mask/` and `cameras.npz`.
+Then press Start training and watch the loss, a render and the 3D surface update. The mesh can be exported as PLY. Runs are saved in `exps/app`.
+
+Cutting out the object needs a model file (224 MB). Download
+[BiRefNet-general-bb_swin_v1_tiny-epoch_232.onnx](https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet-general-bb_swin_v1_tiny-epoch_232.onnx)
+into `models/`. Check its licence before distributing it with the app.
+
+Two config switches, both off in the thesis configs so that their results stay reproducible: `model.hash_interpolation` blends
+between hash grid cells (the app uses it for the hash grid method), and `model.nffb_corrected` is an experimental change to the NFFB encoders.
 
 These encoders run on all hardware: `FFB`, `StyleModNFFB`, `HashGrid`, `FourierFeatures`, `NerfPos`.
 These need an NVIDIA GPU and their CUDA extensions: `HashGridTcnn`, `FFBTcnn`, `HashGridCUDA`, `PermutohedralEncoder`.
