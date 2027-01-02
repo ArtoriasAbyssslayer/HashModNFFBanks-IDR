@@ -32,6 +32,7 @@ class PositionalEncoding(nn.Module):
         else:
             freq_bands = torch.linspace(2.**0., 2.**max_freq, N_freqs)
 
+        self.register_buffer('freq_bands', freq_bands.float(), persistent=False)
         for freq in freq_bands:
             for p_fn in self.kwargs['periodic_fns']:
                 embed_fns.append(lambda x, p_fn=p_fn, freq=freq: p_fn(x * freq))
@@ -42,7 +43,14 @@ class PositionalEncoding(nn.Module):
         
     # Custom embed function in order to use to for simple Frequency Embedding
     def embed(self,inputs):
-        posenc_embeds= torch.cat([fn(inputs) for fn in self.embed_fns], -1)
+        if self.kwargs['periodic_fns'] == [torch.sin, torch.cos]:
+            # same values and order as calling embed_fns one by one, in far fewer GPU operations
+            scaled = inputs.unsqueeze(-2) * self.freq_bands.to(inputs)[:, None]
+            posenc_embeds = torch.stack([torch.sin(scaled), torch.cos(scaled)], -2).flatten(-3)
+            if self.include_input:
+                posenc_embeds = torch.cat([inputs, posenc_embeds], -1)
+        else:
+            posenc_embeds= torch.cat([fn(inputs) for fn in self.embed_fns], -1)
         if self.include_input:
             return torch.cat([inputs, posenc_embeds], -1)
         else:

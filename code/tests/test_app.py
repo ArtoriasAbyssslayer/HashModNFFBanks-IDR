@@ -7,13 +7,17 @@ import numpy as np
 import pytest
 import torch
 import trimesh
+from pyhocon import ConfigFactory
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.dirname(HERE), HERE]
 
 import synthetic
-from app.session import TrainingSession, check_scene
+from app.session import METHODS, QUALITY, TrainingSession, check_scene
+from app.worker import write_conf
 from datasets.scene_dataset import SceneDataset
+from model.embeddings.wavelet_nffb import WaveletFilterBank
+from model.implicit_differentiable_renderer import IDRNetwork
 
 
 @pytest.fixture
@@ -51,6 +55,17 @@ def test_scaling_keeps_rays(scene):
     small = torch.linalg.solve(half.intrinsics_all[0][:3, :3], torch.tensor([10.0, 5.0, 1.0]))
     large = torch.linalg.solve(full.intrinsics_all[0][:3, :3], torch.tensor([20.5, 10.5, 1.0]))
     assert torch.allclose(small, large, atol=1e-5)
+
+
+@pytest.mark.parametrize("quality", list(QUALITY))
+@pytest.mark.parametrize("method", list(METHODS.values()))
+def test_every_method_builds_from_the_app_settings(tmp_path, method, quality):
+    conf = ConfigFactory.parse_file(write_conf({"conf": method, "quality": quality, "run_steps": 77}, str(tmp_path)))
+    assert conf.get_int("train.schedule_steps") == 77
+    model = IDRNetwork(conf.get_config("model"))
+    wavelets = [module for module in model.modules() if isinstance(module, WaveletFilterBank)]
+    assert len(wavelets) == (2 if method.startswith("FFB") else 0)  # one for the shape, one for colour
+    assert torch.isfinite(model.implicit_network(torch.rand(10, 3) - 0.5)).all()
 
 
 def test_session_trains_previews_and_stops(scene, tmp_path):

@@ -149,18 +149,36 @@ class MultiResHashGridMLP(nn.Module):
                 output_dim = n_levels * max_points_per_level + (self.freq_encoding.embeddings_dim-in_dim)
                 self.embeddings_dim = in_dim + output_dim
             else:
-                self.embeddings_dim = self.output_dim
+                self.embeddings_dim = n_levels * max_points_per_level
+        self.smooth_interpolation = False
+        sizes = [level.hashmap_size for level in self.levels]
+        self.register_buffer('resolutions', torch.tensor([float(level.resolution) for level in self.levels]), persistent=False)
+        self.register_buffer('sizes', torch.tensor(sizes), persistent=False)
+        self.register_buffer('offsets', torch.tensor([0] + sizes[:-1]).cumsum(0), persistent=False)
                 
                 
     def forward(self, x: torch.Tensor,compute_grad=False)->torch.Tensor:
         " In forard return concatenated emmbedding grids in each level resolution." 
-        if self.include_input == True:
-            return torch.cat([self.freq_encoding(x),torch.cat([level(x) for level in self.levels], dim=-1)],dim=-1)
+        grid = self.all_levels(x)
+        return torch.cat([self.freq_encoding(x), grid], dim=-1) if self.include_input else grid
+
+    def all_levels(self, x):
+        """Same as joining level(x) of every level, but in one go: many small GPU operations are slow."""
+        first = self.levels[0]
+        scaled = x.unsqueeze(-2) * self.resolutions.to(x)[:, None]  # (b..., level, dim)
+        if first.interpolate:
+            cell = torch.floor(scaled).long()
+            frac = (scaled - cell).unsqueeze(-2)
+            if self.smooth_interpolation:
+                frac = frac * frac * (3 - 2 * frac)
+            corners = torch.where(first.bin_mask, cell.unsqueeze(-2), cell.unsqueeze(-2) + 1)  # (b..., level, neig, dim)
+            weights = torch.where(first.bin_mask, 1 - frac, frac).prod(dim=-1, keepdim=True)
         else:
-            return torch.cat([level(x) for level in self.levels], dim=-1)
-           
-        
-
-
-
-
+            # thesis behaviour: only the cell corner counts, see _HashGridMLP.forward
+            corners = scaled.long().unsqueeze(-2)
+            weights = None
+        entries = hash_func(corners, first.primes, self.sizes[:, None]) + self.offsets[:, None]
+        table = torch.cat([level.embedding.weight for level in self.levels])
+        values = nn.functional.embedding(entries, table)  # (b..., level, neig, feat)
+        values = values.squeeze(-2) if weights is None else (values * weights).sum(dim=-2)
+        return values.flatten(-2)

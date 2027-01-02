@@ -259,6 +259,10 @@ class App:
             hello_imgui.DockableWindow("3D view", "MainDockSpace", self.view_panel),
             hello_imgui.DockableWindow("Progress", "Bottom", self.progress_panel),
             hello_imgui.DockableWindow("Photo and render", "BottomRight", self.render_panel)]
+        for window in params.docking_params.dockable_windows:
+            # Nothing in the app reopens a closed panel, so closing them all left a black window for good
+            window.can_be_closed = False
+            window.remember_is_visible = False
         params.callbacks.pre_new_frame = self.before_frame
         params.callbacks.before_exit = self.close
         return params

@@ -1,3 +1,4 @@
+import math
 import os
 import shutil
 from datetime import datetime
@@ -5,6 +6,7 @@ from pyhocon import ConfigFactory
 import sys
 import threading
 import torch
+from model.embeddings.hashGridEmbedding import MultiResHashGridMLP
 import utils.general as utils
 import utils.plots as plt
 
@@ -136,7 +138,17 @@ class IDRTrainRunner():
         self.loss = utils.get_class(self.conf.get_string('train.loss_class'))(**self.conf.get_config('loss'))
 
         self.lr = self.conf.get_float('train.learning_rate')
-        self.optimizer = torch.optim.Adam(self.model.parameters(), lr=self.lr)
+        # How much faster the hash grid tables learn than the networks. 1 by default, as in the thesis
+        grid_lr_factor = self.conf.get_float('train.grid_lr_factor', default=1.0)
+        self.grids = [module for module in self.model.modules() if isinstance(module, MultiResHashGridMLP)]
+        self.steps_done = 0
+        if grid_lr_factor != 1:
+            tables = [level.embedding.weight for grid in self.grids for level in grid.levels]
+            others = [p for p in self.model.parameters() if not any(p is table for table in tables)]
+            groups = [{'params': others}] + ([{'params': tables, 'lr': self.lr * grid_lr_factor}] if tables else [])
+            self.optimizer = torch.optim.Adam(groups, lr=self.lr)
+        else:
+            self.optimizer = torch.optim.Adam(self.model.parameters(), lr=self.lr)
         self.sched_milestones = self.conf.get_list('train.sched_milestones', default=[])
         self.sched_factor = self.conf.get_float('train.sched_factor', default=0.0)
         self.scheduler = torch.optim.lr_scheduler.MultiStepLR(self.optimizer, self.sched_milestones, gamma=self.sched_factor)
@@ -149,6 +161,13 @@ class IDRTrainRunner():
 
             self.optimizer_cam = torch.optim.SparseAdam(self.pose_vecs.parameters(), self.conf.get_float('train.learning_rate_cam'))
 
+        # Off (0) by default, so thesis configs reproduce their results. Otherwise the learning rate falls and the
+        # mask loss sharpens over this many steps. The epoch milestones above are never reached in short runs.
+        self.schedule_steps = self.conf.get_int('train.schedule_steps', default=0)
+        if self.schedule_steps:
+            self.base_alpha = self.loss.alpha
+            self.scheduler = torch.optim.lr_scheduler.LambdaLR(self.optimizer, lambda _: self.lr_scale())
+
         self.start_epoch = 0
         if is_continue:
             old_checkpnts_dir = os.path.join(self.expdir, timestamp, 'checkpoints')
@@ -157,6 +176,7 @@ class IDRTrainRunner():
                 os.path.join(old_checkpnts_dir, 'ModelParameters', str(kwargs['checkpoint']) + ".pth"), map_location=self.device)
             self.model.load_state_dict(saved_model_state["model_state_dict"])
             self.start_epoch = saved_model_state['epoch']
+            self.steps_done = self.start_epoch * len(self.train_dataloader)
             data = torch.load(
                 os.path.join(old_checkpnts_dir, 'OptimizerParameters', str(kwargs['checkpoint']) + ".pth"), map_location=self.device)
             self.optimizer.load_state_dict(data["optimizer_state_dict"])
@@ -189,8 +209,19 @@ class IDRTrainRunner():
         self.alpha_milestones = self.conf.get_list('train.alpha_milestones', default=[])
         self.alpha_factor = self.conf.get_float('train.alpha_factor', default=0.0)
         for acc in self.alpha_milestones:
-            if self.start_epoch > acc:
+            if self.start_epoch > acc and not self.schedule_steps:
                 self.loss.alpha = self.loss.alpha * self.alpha_factor
+
+    def lr_scale(self):
+        """Full learning rate at first, then a smooth fall to a twentieth of it at the end of the schedule."""
+        done = min(1.0, self.steps_done / self.schedule_steps)
+        return 0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * done))
+
+    def follow_schedule(self):
+        self.scheduler.step()
+        # doubles up to five times between 30% and 80% of the run, like the thesis milestones in a long run
+        doublings = max(0, min(5, int((self.steps_done / self.schedule_steps - 0.2) * 10)))
+        self.loss.alpha = self.base_alpha * 2 ** doublings
 
     def request_stop(self):
         self._stop.set()
@@ -281,6 +312,9 @@ class IDRTrainRunner():
         # Clip gradients to avoid gradient explosion
         torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
         self.optimizer.step()
+        self.steps_done += 1
+        if self.schedule_steps:
+            self.follow_schedule()
         if self.train_cameras:
             self.optimizer_cam.step()
         return model_outputs, ground_truth, {key: value.item() for key, value in loss_output.items()}
@@ -302,7 +336,7 @@ class IDRTrainRunner():
             print("Stopped at epoch {0}, checkpoint saved".format(epoch))
 
     def train_epoch(self, epoch, losses):
-        if epoch in self.alpha_milestones:
+        if epoch in self.alpha_milestones and not self.schedule_steps:
             self.loss.alpha = self.loss.alpha * self.alpha_factor
         if epoch % 10 == 0:
             self.save_checkpoints(epoch)
@@ -333,7 +367,8 @@ class IDRTrainRunner():
         self.writer.add_scalar('Loss/eikonal_loss', values['eikonal_loss'], epoch)
         self.writer.add_scalar('Loss/mask_loss', values['mask_loss'], epoch)
         self.clear_gpu_memory()
-        self.scheduler.step()
+        if not self.schedule_steps:
+            self.scheduler.step()
 
     def clear_gpu_memory(self):
         import gc

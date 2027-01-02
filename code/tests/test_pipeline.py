@@ -10,7 +10,7 @@ import imageio.v2 as imageio
 import numpy as np
 import pytest
 import torch
-from pyhocon import ConfigFactory
+from pyhocon import ConfigFactory, HOCONConverter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.dirname(HERE), HERE]
@@ -18,9 +18,11 @@ sys.path[:0] = [os.path.dirname(HERE), HERE]
 import synthetic
 from datasets.scene_dataset import SceneDataset
 from model.custom_embedder_decoder import NVIDIA_EMBEDDERS, Custom_Embedding_Network
-from model.embeddings.hashGridEmbedding import _HashGridMLP
+from model.embeddings.hashGridEmbedding import MultiResHashGridMLP, _HashGridMLP
+from model.embeddings.wavelet_nffb import WaveletFilterBank
 from model.implicit_differentiable_renderer import IDRNetwork
 from model.metrics import chamfer_distance
+from model.ray_tracing import RayTracing
 from training.idr_train import IDRTrainRunner
 from utils import device as hw
 from utils import plots
@@ -148,6 +150,25 @@ def test_surface_points_are_used_only_when_asked(scene, tmp_path):
     assert values[-1] < 0.7 * values[0]
 
 
+def test_schedule_follows_the_run_length(scene, tmp_path):
+    conf = ConfigFactory.parse_file(CONF)
+    conf.put("train.schedule_steps", 16)
+    conf.put("train.grid_lr_factor", 10.0)
+    conf.put("model.embedding_network.embed_type", "HashGrid")
+    path = tmp_path / "schedule.conf"
+    path.write_text(HOCONConverter.to_hocon(conf))
+    r = runner(scene, tmp_path / "scheduled", conf=str(path), nepochs=1)
+    networks, tables = r.optimizer.param_groups
+    assert len(tables["params"]) == len(r.grids[0].levels)
+    assert sum(len(group["params"]) for group in (networks, tables)) == len(list(r.model.parameters()))
+    lr, alpha = networks["lr"], r.loss.alpha
+    assert tables["lr"] == pytest.approx(10 * lr)
+    r.run()
+    assert r.steps_done == 16
+    assert networks["lr"] == pytest.approx(0.05 * lr) and tables["lr"] == pytest.approx(0.5 * lr)
+    assert r.loss.alpha == 32 * alpha
+
+
 @pytest.mark.parametrize("max_side", [None, 32])
 def test_images_cropped_to_different_sizes(scene, tmp_path, max_side):
     """Cropping the right and bottom moves no pixel, so every sampled ray and colour must still exist in the full scene."""
@@ -190,25 +211,45 @@ def test_hash_interpolation_is_opt_in():
 
 
 @pytest.mark.parametrize("embed_type", ["FFB", "StyleModNFFB"])
-def test_corrected_nffb(embed_type):
-    text = open(CONF).read().replace("embed_type = NerfPos\n        log2", f"embed_type = {embed_type}\n        log2")
-    conf = ConfigFactory.parse_string(text)
-    conf.put("model.implicit_network.multires", 6)
-    conf.put("model.hash_interpolation", True)
-    assert not IDRNetwork(conf.get_config("model")).implicit_network.embed_model.embedder_obj.corrected
-    conf.put("model.nffb_corrected", True)
+def test_wavelet_nffb(embed_type):
+    conf = ConfigFactory.parse_file(CONF)
+    conf.put("model.embedding_network", ConfigFactory.from_dict({
+        "embed_type": embed_type, "log2_max_hash_size": 12, "max_points_per_entry": 4, "base_resolution": 8,
+        "desired_resolution": 256, "bound": 1.0}))
+    conf.put("model.encode_points_for_colour", True)
+    conf.put("model.nffb_wavelets", True)
     torch.manual_seed(0)
-    network = IDRNetwork(conf.get_config("model")).implicit_network
+    model = IDRNetwork(conf.get_config("model"))
+    network, bank = model.implicit_network, model.implicit_network.embed_model.embedder_obj
+    assert bank.style_modulation == (embed_type == "StyleModNFFB")
+    # each level covers the octave above the level before it, and finer bands start weaker
+    frequency = bank.waves.norm(dim=-1)
+    assert (frequency[1:].min(dim=1).values >= 0.95 * frequency[:-1].max(dim=1).values).all()
+    points = torch.rand(500, 3) - 0.5
+    size = bank.bands(points).abs().mean(dim=(0, 2))
+    assert (size[1:] < size[:-1]).all()
     # starts as a surface around the origin: inside at the centre, outside further away
     directions = torch.nn.functional.normalize(torch.randn(200, 3), dim=1)
-    assert network(torch.zeros(1, 3))[0, 0] < 0
-    outside = network(0.95 * directions)[:, 0]
-    assert outside.mean() > 0.3 and (outside > 0).float().mean() > 0.95
-    # every hash grid level and the style attention are trained
-    encoder = network.embed_model.embedder_obj
-    encoder(torch.rand(500, 3) - 0.5).square().sum().backward()
-    unused = [name for name, p in encoder.named_parameters() if p.grad is None or p.grad.abs().sum() == 0]
-    assert not unused
+    assert network(torch.zeros(1, 3))[0, 0] < 0 and (network(0.95 * directions)[:, 0] > 0).float().mean() > 0.95
+    # every level, and the steering between levels, can learn, for shape and for colour
+    for encoder in (bank, model.rendering_network.point_encoder.embedder_obj):
+        torch.nn.init.normal_(encoder.grid.levels[0].embedding.weight)
+        encoder(points).square().sum().backward()
+        unused = [name for name, p in encoder.named_parameters() if p.grad is None or p.grad.abs().sum() == 0]
+        assert not unused
+
+
+def test_wavelet_normals_are_continuous():
+    torch.manual_seed(0)
+    bank = WaveletFilterBank(n_levels=3)
+    for level in bank.grid.levels:
+        torch.nn.init.normal_(level.embedding.weight)
+    face = torch.tensor([[0.25, 0.11, -0.32]])  # on a cell face of every level
+    step = torch.tensor([[1e-4, 0.0, 0.0]])
+    weights = torch.randn(bank.embeddings_dim)
+    normals = [torch.autograd.grad((bank(x) @ weights).sum(), x)[0]
+               for x in ((face - step).requires_grad_(), (face + step).requires_grad_())]
+    assert torch.allclose(*normals, rtol=0.02, atol=0.05)
 
 
 def test_hash_interpolation_is_continuous_with_gradient():
@@ -224,6 +265,31 @@ def test_hash_interpolation_is_continuous_with_gradient():
         grid(x + 0.01).sum().backward()
         assert x.grad.abs().sum() > 0
         grid.interpolate = False
+
+@pytest.mark.parametrize("interpolate", [False, True])
+def test_joined_hash_levels_match_single_levels(interpolate):
+    torch.manual_seed(0)
+    grid = MultiResHashGridMLP(True, 3, 6, 2, 12, 8, 256)
+    for level in grid.levels:
+        level.interpolate = interpolate
+        torch.nn.init.normal_(level.embedding.weight)
+    points = torch.rand(300, 3) * 3 - 1
+    one_by_one = torch.cat([level(points) for level in grid.levels], dim=-1)
+    assert torch.allclose(grid.all_levels(points), one_by_one, atol=1e-5)
+
+
+def test_ray_tracer_finds_a_known_surface():
+    tracer = RayTracing(line_step_iters=3).eval()
+    camera = torch.tensor([[0.0, 0.0, -2.5]])
+    target = torch.rand(1, 400, 3) * 1.2 - 0.6
+    rays = torch.nn.functional.normalize(target - camera[:, None], dim=-1)
+    points, hit, distance = tracer(lambda x: x.norm(dim=-1) - 0.5, camera, torch.ones(400, dtype=torch.bool), rays)
+    along = -(rays[0] @ camera[0])
+    gap = (camera[0].norm() ** 2 - along ** 2).sqrt()  # closest the ray comes to the centre
+    assert (hit == (gap < 0.5))[(gap - 0.5).abs() > 0.01].all()
+    sure = gap < 0.49
+    assert torch.allclose(distance[sure], (along - (0.25 - gap ** 2).clamp_min(0).sqrt())[sure], atol=1e-3)
+
 
 def test_nvidia_only_encoder_names_an_alternative(monkeypatch):
     monkeypatch.setitem(NVIDIA_EMBEDDERS, "HashGridTcnn", ("missing_cuda_package", "X", "hashGridEncoderTcnn", "HashGrid"))
