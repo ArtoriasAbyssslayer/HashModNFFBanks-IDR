@@ -2,6 +2,20 @@ import torch
 import torch.nn as nn
 from utils import rend_util
 
+# Points per network call when sampling many at once. Few large calls are much faster than many small ones.
+SAMPLES_PER_CALL = 100000
+
+
+def sdf_from_both_ends(sdf, start_points, start_mask, end_points, end_mask):
+    """SDF at the chosen start and end points in one network call, 0 elsewhere."""
+    n = start_points.shape[0]
+    chosen = torch.cat([start_mask, end_mask]).nonzero().flatten()
+    values = torch.zeros(2 * n, device=start_points.device)
+    if len(chosen):
+        values[chosen] = sdf(torch.cat([start_points, end_points])[chosen])
+    return values[:n], values[n:]
+
+
 class RayTracing(nn.Module):
     def __init__(
             self,
@@ -122,27 +136,19 @@ class RayTracing(nn.Module):
         # Iterate on the rays (from both sides) till finding a surface
         iters = 0
 
-        next_sdf_start = torch.zeros_like(acc_start_dis)
-        next_sdf_start[unfinished_mask_start] = sdf(curr_start_points[unfinished_mask_start])
-
-        next_sdf_end = torch.zeros_like(acc_end_dis)
-        next_sdf_end[unfinished_mask_end] = sdf(curr_end_points[unfinished_mask_end])
+        next_sdf_start, next_sdf_end = sdf_from_both_ends(
+            sdf, curr_start_points, unfinished_mask_start, curr_end_points, unfinished_mask_end)
 
         while True:
             # Update sdf
-            curr_sdf_start = torch.zeros_like(acc_start_dis)
-            curr_sdf_start[unfinished_mask_start] = next_sdf_start[unfinished_mask_start]
-            curr_sdf_start[curr_sdf_start <= self.sdf_threshold] = 0
-
-            curr_sdf_end = torch.zeros_like(acc_end_dis)
-            curr_sdf_end[unfinished_mask_end] = next_sdf_end[unfinished_mask_end]
-            curr_sdf_end[curr_sdf_end <= self.sdf_threshold] = 0
+            curr_sdf_start = torch.where(unfinished_mask_start & (next_sdf_start > self.sdf_threshold), next_sdf_start, 0.0)
+            curr_sdf_end = torch.where(unfinished_mask_end & (next_sdf_end > self.sdf_threshold), next_sdf_end, 0.0)
 
             # Update masks
             unfinished_mask_start = unfinished_mask_start & (curr_sdf_start > self.sdf_threshold)
             unfinished_mask_end = unfinished_mask_end & (curr_sdf_end > self.sdf_threshold)
 
-            if (unfinished_mask_start.sum() == 0 and unfinished_mask_end.sum() == 0) or iters == self.sphere_tracing_iters:
+            if iters == self.sphere_tracing_iters or not (unfinished_mask_start | unfinished_mask_end).any():
                 break
             iters += 1
 
@@ -156,32 +162,26 @@ class RayTracing(nn.Module):
             curr_end_points = (cam_loc.unsqueeze(1) + acc_end_dis.reshape(batch_size, num_pixels, 1) * ray_directions).reshape(-1, 3)
 
             # Fix points which wrongly crossed the surface
-            next_sdf_start = torch.zeros_like(acc_start_dis)
-            next_sdf_start[unfinished_mask_start] = sdf(curr_start_points[unfinished_mask_start])
+            next_sdf_start, next_sdf_end = sdf_from_both_ends(
+                sdf, curr_start_points, unfinished_mask_start, curr_end_points, unfinished_mask_end)
 
-            next_sdf_end = torch.zeros_like(acc_end_dis)
-            next_sdf_end[unfinished_mask_end] = sdf(curr_end_points[unfinished_mask_end])
-
-            not_projected_start = next_sdf_start < 0
-            not_projected_end = next_sdf_end < 0
-            not_proj_iters = 0
-            while (not_projected_start.sum() > 0 or not_projected_end.sum() > 0) and not_proj_iters < self.line_step_iters:
-                # Step backwards
-                acc_start_dis[not_projected_start] -= ((1 - self.line_search_step) / (2 ** not_proj_iters)) * curr_sdf_start[not_projected_start]
-                curr_start_points[not_projected_start] = (cam_loc.unsqueeze(1) + acc_start_dis.reshape(batch_size, num_pixels, 1) * ray_directions).reshape(-1, 3)[not_projected_start]
-
-                acc_end_dis[not_projected_end] += ((1 - self.line_search_step) / (2 ** not_proj_iters)) * curr_sdf_end[not_projected_end]
-                curr_end_points[not_projected_end] = (cam_loc.unsqueeze(1) + acc_end_dis.reshape(batch_size, num_pixels, 1) * ray_directions).reshape(-1, 3)[not_projected_end]
-
-                
-                # Calc sdf
-                next_sdf_start[not_projected_start] = sdf(curr_start_points[not_projected_start])
-                next_sdf_end[not_projected_end] = sdf(curr_end_points[not_projected_end])
-
-                # Update mask
+            for not_proj_iters in range(self.line_step_iters):
                 not_projected_start = next_sdf_start < 0
                 not_projected_end = next_sdf_end < 0
-                not_proj_iters += 1
+                if not (not_projected_start | not_projected_end).any():
+                    break
+                # Step backwards
+                back = (1 - self.line_search_step) / (2 ** not_proj_iters)
+                acc_start_dis = torch.where(not_projected_start, acc_start_dis - back * curr_sdf_start, acc_start_dis)
+                acc_end_dis = torch.where(not_projected_end, acc_end_dis + back * curr_sdf_end, acc_end_dis)
+                curr_start_points = (cam_loc.unsqueeze(1) + acc_start_dis.reshape(batch_size, num_pixels, 1) * ray_directions).reshape(-1, 3)
+                curr_end_points = (cam_loc.unsqueeze(1) + acc_end_dis.reshape(batch_size, num_pixels, 1) * ray_directions).reshape(-1, 3)
+
+                # Calc sdf
+                new_sdf_start, new_sdf_end = sdf_from_both_ends(
+                    sdf, curr_start_points, not_projected_start, curr_end_points, not_projected_end)
+                next_sdf_start = torch.where(not_projected_start, new_sdf_start, next_sdf_start)
+                next_sdf_end = torch.where(not_projected_end, new_sdf_end, next_sdf_end)
 
             unfinished_mask_start = unfinished_mask_start & (acc_start_dis < acc_end_dis)
             unfinished_mask_end = unfinished_mask_end & (acc_start_dis < acc_end_dis)
@@ -206,7 +206,7 @@ class RayTracing(nn.Module):
         pts_intervals = pts_intervals.reshape((-1, self.n_steps))[sampler_mask]
 
         sdf_val_all = []
-        for pnts in torch.split(points.reshape(-1, 3), 10000, dim=0):
+        for pnts in torch.split(points.reshape(-1, 3), SAMPLES_PER_CALL, dim=0):
             sdf_val_all.append(sdf(pnts))
         sdf_val = torch.cat(sdf_val_all).reshape(-1, self.n_steps)
 
@@ -255,14 +255,9 @@ class RayTracing(nn.Module):
         for i in range(self.n_secant_steps):
             p_mid = cam_loc + z_pred.unsqueeze(-1) * ray_directions
             sdf_mid = sdf(p_mid)
-            ind_low = sdf_mid > 0
-            if ind_low.sum() > 0:
-                z_low[ind_low] = z_pred[ind_low]
-                sdf_low[ind_low] = sdf_mid[ind_low]
-            ind_high = sdf_mid < 0
-            if ind_high.sum() > 0:
-                z_high[ind_high] = z_pred[ind_high]
-                sdf_high[ind_high] = sdf_mid[ind_high]
+            low, high = sdf_mid > 0, sdf_mid < 0
+            z_low, sdf_low = torch.where(low, z_pred, z_low), torch.where(low, sdf_mid, sdf_low)
+            z_high, sdf_high = torch.where(high, z_pred, z_high), torch.where(high, sdf_mid, sdf_high)
 
             z_pred = - sdf_low * (z_high - z_low) / (sdf_high - sdf_low) + z_low
 
@@ -287,7 +282,7 @@ class RayTracing(nn.Module):
         points = mask_points_all.reshape(-1, 3)
 
         mask_sdf_all = []
-        for pnts in torch.split(points, 10000, dim=0):
+        for pnts in torch.split(points, SAMPLES_PER_CALL, dim=0):
             mask_sdf_all.append(sdf(pnts))
 
         mask_sdf_all = torch.cat(mask_sdf_all).reshape(-1, n)

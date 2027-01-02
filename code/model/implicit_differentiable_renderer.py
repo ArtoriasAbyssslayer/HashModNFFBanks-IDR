@@ -27,7 +27,7 @@ class ImplicitNetwork(nn.Module):
             base_resolution=64,
             desired_resolution=None,
             bound:float=1.0,
-            nffb_corrected=False
+            nffb_wavelets=False
     ):
         super(ImplicitNetwork,self).__init__()
         dims = [d_in] + dims + [d_out + feature_vector_size]
@@ -47,7 +47,7 @@ class ImplicitNetwork(nn.Module):
                                                     base_resolution=base_resolution,
                                                     desired_resolution=desired_resolution,
                                                     bound=bound,
-                                                    nffb_corrected=nffb_corrected)
+                                                    nffb_wavelets=nffb_wavelets)
                 embed_fn, input_ch = self.embed_model.forward, self.embed_model.embeddings_dim
                 self.embed_fn = embed_fn
                 dims[0] = input_ch    
@@ -120,19 +120,23 @@ class ImplicitNetwork(nn.Module):
         return x
 
     # Compute Gradient of the SDF w.r.t. the input points -> High order derivatives
-    def gradient(self, x):   
-        x.requires_grad_(True)
-        y = self.forward(x)[:,:1]
-        d_output = torch.ones_like(y, requires_grad=False, device=y.device)
+    def gradient(self, x):
+        return self.value_and_gradient(x)[1]
+
+    def value_and_gradient(self, x):
+        """The network output and the SDF gradient from a single pass."""
+        if not x.requires_grad:
+            x.requires_grad_(True)
+        output = self.forward(x)
+        y = output[:, :1]
         gradients = torch.autograd.grad(
             outputs=y,
             inputs=x,
-            grad_outputs=d_output,
+            grad_outputs=torch.ones_like(y),
             create_graph=True,
             retain_graph=True,
             only_inputs=True)[0]
-        gradients = gradients.to(x.device)
-        return gradients.unsqueeze(1)
+        return output, gradients.unsqueeze(1)
 
 class RenderingNetwork(nn.Module):
     def __init__(
@@ -145,7 +149,7 @@ class RenderingNetwork(nn.Module):
             weight_norm=True,
             multires_view=0,
             viewdirs_embed_type='NerfPos',
-            nffb_corrected=False,
+            point_encoder=None,
     ):
         super(RenderingNetwork,self).__init__()
         self.feature_vector_size = feature_vector_size
@@ -188,12 +192,17 @@ class RenderingNetwork(nn.Module):
                                                            log2_max_hash_size=multires_view-1,
                                                            base_resolution=16,
                                                            desired_resolution=512,
-                                                           bound=1.0,
-                                                           nffb_corrected=nffb_corrected)
+                                                           bound=1.0)
                     self.embedview_fn, input_ch = self.embed_model.forward, self.embed_model.embeddings_dim
                     dims[0] += (input_ch - d_in)
         else:
             raise ValueError('No Embedding Network config provided for VIEWDIRS')
+
+        # Optional: the colour network sees the encoded point itself, so that fine texture
+        # does not have to pass through the network that describes the shape
+        self.point_encoder = point_encoder
+        if point_encoder is not None:
+            dims[0] += point_encoder.embeddings_dim
 
         self.num_layers = len(dims)
 
@@ -219,6 +228,9 @@ class RenderingNetwork(nn.Module):
         elif self.mode == 'no_normal':
             rendering_input = torch.cat([points, view_dirs, feature_vectors], dim=-1)
 
+        if self.point_encoder is not None:
+            rendering_input = torch.cat([rendering_input, self.point_encoder(points)], dim=-1)
+
         x = rendering_input
 
         for l in range(0, self.num_layers - 1):
@@ -236,19 +248,24 @@ class IDRNetwork(nn.Module):
     def __init__(self, conf):
         super(IDRNetwork,self).__init__()
         self.feature_vector_size = conf.get_int('feature_vector_size')
-        corrected = {'nffb_corrected': conf.get_bool('nffb_corrected', default=False)}
         if conf.get_config('embedding_network') is not None:
             implicit_network_kwargs = conf.get_config('implicit_network')
             embedding_network_kwargs = conf.get_config('embedding_network')
             IDRNetInputEmbed_conf = {**implicit_network_kwargs, **embedding_network_kwargs}
-            self.implicit_network = ImplicitNetwork(self.feature_vector_size,**IDRNetInputEmbed_conf, **corrected)
-            self.rendering_network = RenderingNetwork(self.feature_vector_size, **conf.get_config('rendering_network'), **corrected)
+            wavelets = conf.get_bool('nffb_wavelets', default=False)
+            self.implicit_network = ImplicitNetwork(self.feature_vector_size,**IDRNetInputEmbed_conf, nffb_wavelets=wavelets)
+            point_encoder = None
+            if conf.get_bool('encode_points_for_colour', default=False):
+                point_encoder = Custom_Embedding_Network(
+                    input_dims=3, network_dims=[3], multires=implicit_network_kwargs['multires'], **embedding_network_kwargs,
+                    nffb_wavelets=wavelets, for_colour=True)
+            self.rendering_network = RenderingNetwork(self.feature_vector_size, **conf.get_config('rendering_network'), point_encoder=point_encoder)
         else:
-            self.implicit_network = ImplicitNetwork(self.feature_vector_size, **conf.get_config('implicit_network'), **corrected)
-            self.rendering_network = RenderingNetwork(self.feature_vector_size, **conf.get_config('rendering_network'), **corrected)
+            self.implicit_network = ImplicitNetwork(self.feature_vector_size, **conf.get_config('implicit_network'))
+            self.rendering_network = RenderingNetwork(self.feature_vector_size, **conf.get_config('rendering_network'))
         # Off unless the config asks for it, so thesis configs reproduce their results
         for module in self.modules():
-            if isinstance(module, _HashGridMLP):
+            if isinstance(module, _HashGridMLP) and not module.interpolate:
                 module.interpolate = conf.get_bool('hash_interpolation', default=False)
         self.ray_tracer = RayTracing(**conf.get_config('ray_tracer'))
         self.sample_network = SampleNetwork()
@@ -268,7 +285,8 @@ class IDRNetwork(nn.Module):
         batch_size, num_pixels, _ = ray_dirs.shape
 
         self.implicit_network.eval()
-        with torch.no_grad():
+        # cached(): work out the weight-normalised weights once, not in every one of the tracer's network calls
+        with torch.no_grad(), torch.nn.utils.parametrize.cached():
             points, network_object_mask, dists = self.ray_tracer(sdf=lambda x: self.implicit_network(x)[:, 0],
                                                                  cam_loc=cam_loc,
                                                                  object_mask=object_mask,
@@ -298,9 +316,7 @@ class IDRNetwork(nn.Module):
 
             points_all = torch.cat([surface_points, eikonal_points], dim=0)
 
-            output = self.implicit_network(surface_points)
-            surface_sdf_values = output[:N, 0:1].detach()
-            del output
+            surface_sdf_values = surface_output.detach()
 
             g = self.implicit_network.gradient(points_all)
             surface_points_grad = g[:N, 0, :].clone().detach()
@@ -346,8 +362,7 @@ class IDRNetwork(nn.Module):
         if points.shape[0] == 0:
             return torch.zeros(0, 3, device=points.device, dtype=points.dtype)
         
-        output = self.implicit_network(points)
-        g = self.implicit_network.gradient(points)
+        output, g = self.implicit_network.value_and_gradient(points)
         normals = g[:, 0, :]
 
         feature_vectors = output[:, 1:]

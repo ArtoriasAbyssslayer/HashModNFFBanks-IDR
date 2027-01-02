@@ -67,18 +67,43 @@ class AppTrainer(IDRTrainRunner):
         return os.path.join(folder, f"surface_{name}.ply") if trace else None
 
 
+# What the app changes in the thesis configs. Each was compared on scan0, scan 65 and objects with a known surface.
+FOR_ALL_METHODS = {
+    "train.learning_rate": 3e-4,
+    "train.grid_lr_factor": 10.0,
+    "train.surface_points_weight": 5.0,
+    "model.hash_interpolation": True,
+    "model.encode_points_for_colour": True,
+    # encoding the viewing direction with a hash grid or NFFB memorises the photos
+    "model.rendering_network.viewdirs_embed_type": "NerfPos",
+}
+WAVELET_NFFB = {
+    "model.nffb_wavelets": True,
+    "model.implicit_network.dims": [256] * 3,
+    "model.implicit_network.skip_in": [],
+    "model.rendering_network.dims": [256] * 2,
+    "model.embedding_network.bound": 1.0,
+    "model.embedding_network.base_resolution": 8,
+    "model.embedding_network.log2_max_hash_size": 18,
+    "model.embedding_network.max_points_per_entry": 4,
+}
+FOR_METHOD = {
+    "FFB": WAVELET_NFFB,
+    "FFB_StyleMod": WAVELET_NFFB,
+    "MultiResHashPointsAndViewDirs": {"model.implicit_network.multires": 12},
+}
+
+
 def write_conf(options, folder):
+    quality = QUALITY[options["quality"]]
     conf = ConfigFactory.parse_file(os.path.join(
         CODE_DIR, "confs", "embedder_conf_var", options["conf"], "dtu_fixed_cameras.conf"))
-    for key, value in QUALITY[options["quality"]]["conf"].items():
-        conf.put(key, value)
-    # The NFFB methods stay as in the thesis: on scan 65 the first corrected version scored worse
-    conf.put("model.hash_interpolation", options.get("hash_interpolation", not options["conf"].startswith("FFB")))
-    conf.put("model.nffb_corrected", options.get("nffb_corrected", False))
-    # Measured on 11 photos after 900 steps: 5 was best for positional encoding, but too strong for NFFB
-    conf.put("train.surface_points_weight", options.get("surface_points_weight", 5.0 if options["conf"] == "PosEnc" else 1.0))
+    for values in (quality["conf"], FOR_ALL_METHODS, FOR_METHOD.get(options["conf"], {})):
+        for key, value in values.items():
+            conf.put(key, value)
+    conf.put("train.schedule_steps", options.get("run_steps", quality["steps"]))
     conf.put("train.expname", options["conf"])
-    conf.put("dataset", ConfigFactory.from_dict({"data_dir": "", "max_side": QUALITY[options["quality"]]["max_side"]}))
+    conf.put("dataset", ConfigFactory.from_dict({"data_dir": "", "max_side": quality["max_side"]}))
     path = os.path.join(folder, "app.conf")
     with open(path, "w", encoding="utf-8") as file:
         file.write(HOCONConverter.to_hocon(conf))
@@ -123,7 +148,9 @@ def train(options, window):
             show_result()
 
     # an epoch shows every photo once, and the trainer runs epochs 0 to nepochs
-    epochs = options["epochs"] or max(1, math.ceil(quality["steps"] / max(1, len(check_scene(options["scene"])[0]))) - 1)
+    photos = max(1, len(check_scene(options["scene"])[0]))
+    epochs = options["epochs"] or max(1, math.ceil(quality["steps"] / photos) - 1)
+    options["run_steps"] = (epochs + 1) * photos
     trainer = AppTrainer(
         conf=write_conf(options, options["output"]), batch_size=1, nepochs=epochs,
         expname="", gpu_index=options["gpu"], exps_folder_name=options["output"], is_continue=False,

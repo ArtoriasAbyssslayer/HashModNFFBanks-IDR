@@ -4,6 +4,7 @@ import importlib
 from model.embeddings.hashGridEmbedding import MultiResHashGridMLP
 from model.embeddings.frequency_enc import *
 from model.embeddings.nffb3d import FourierFilterBanks
+from model.embeddings.wavelet_nffb import WaveletFilterBank
 
 # Encoders built on CUDA kernels (tinycudann, permutohedral_encoding, our own .cu files).
 # They are imported only when a config asks for one, so everything else runs without them.
@@ -37,7 +38,7 @@ class Custom_Embedding_Network(nn.Module):
         * HashGrid parameters are initialized based on Nvidia's implementation of HashGrid Encoding (Neural Graphics Primitives)
         * The neural fourier filter banks models are initialized with the hashgrid parameters and the positional encoding parameters
     """
-    def __init__(self,input_dims,network_dims,embed_type, multires,log2_max_hash_size,max_points_per_entry,base_resolution,desired_resolution,bound,nffb_corrected=False):
+    def __init__(self,input_dims,network_dims,embed_type, multires,log2_max_hash_size,max_points_per_entry,base_resolution,desired_resolution,bound,nffb_wavelets=False,for_colour=False):
         super(Custom_Embedding_Network, self).__init__()
         embed_kwargs = {
             'MultiResHashEncoderCUDA':{
@@ -178,6 +179,12 @@ class Custom_Embedding_Network(nn.Module):
             'StyleModNFFB':(FourierFilterBanks,'StyleModulatedNFFB'),
         }   
         embed_type = EMBEDDER_ALIASES.get(embed_type, embed_type)
+        if embed_type in ('FFB', 'StyleModNFFB') and nffb_wavelets:
+            self.embedder_obj = WaveletFilterBank(input_dims, n_levels=multires, base_resolution=base_resolution,
+                                                  log2_hashmap_size=log2_max_hash_size, grid_features=max_points_per_entry,
+                                                  smooth=not for_colour, style_modulation=embed_type == 'StyleModNFFB')
+            self.embeddings_dim = self.embedder_obj.embeddings_dim
+            return
         if embed_type in embed_models:
             EmbedderClass, model_key = embed_models[embed_type]
         elif embed_type in NVIDIA_EMBEDDERS:
@@ -185,50 +192,8 @@ class Custom_Embedding_Network(nn.Module):
         else:
             raise ValueError(f"Unknown embed_type '{embed_type}'. Choose from {sorted([*embed_models, *NVIDIA_EMBEDDERS])}")
         selected_kwargs = embed_kwargs[model_key]
-        if EmbedderClass is FourierFilterBanks:
-            selected_kwargs['corrected'] = nffb_corrected
         self.embedder_obj = EmbedderClass(**selected_kwargs)
         self.embeddings_dim = self.embedder_obj.embeddings_dim
     # Apply Embedding to the Input
     def forward(self,x,compute_grad=False): 
             return self.embedder_obj.forward(x)
-
-
-# Utility for geometric initialization of MLP - To be used for pre-training the sdf layers - Imlicit Rendering Network / Renderer / 
-# MLP + Positional Encoding
-class Decoder(torch.nn.Module):
-    def __init__(self, input_dims,internal_dims, output_dims, hidden,embed_fn,skip_in):
-        super().__init__()
-        self.embed_fn = embed_fn
-        net = (torch.nn.Linear(input_dims, internal_dims[1], bias=False), torch.nn.ReLU())
-        for i in range(2,hidden-2):
-            if i in skip_in:
-                output_dims = internal_dims[i+1] - internal_dims[0]
-            else:
-                output_dims = internal_dims[i+1]
-            net = net + (torch.nn.Linear(internal_dims[i], internal_dims[i+1], bias=False), torch.nn.ReLU())
-            
-        net = net + (torch.nn.Linear(internal_dims[hidden-2], output_dims, bias=False),torch.nn.Tanh())
-        self.net = torch.nn.Sequential(*net)
-
-    def forward(self, p):
-        if self.embed_fn is not None:
-            p = self.embed_fn(p)
-        out = self.net(p)
-        return out
-
-    def pre_train_sphere(self, iter):
-        print ("Initialize SDF to sphere")
-        loss_fn = torch.nn.MSELoss()
-        optimizer = torch.optim.Adam(list(self.parameters()), lr=1e-4)
-
-        for i in range(iter):
-            p = torch.rand((1024,3), device=next(self.parameters()).device) - 0.5
-            ref_value  = torch.sqrt((p**2).sum(-1)) - 0.3
-            output = self(p)
-            loss = loss_fn(output[...,0], ref_value)
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
-
-        print("Pre-trained MLP", loss.item())

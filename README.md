@@ -5,7 +5,7 @@ Neural surface reconstruction from photos, with input encodings that capture hig
 NFFB, and adds an app window. It is part of my diploma thesis.
 
 <p align="center">
-  <img width="100%" src="media/app.gif" alt="The app training on 11 photos of a figure: the 3D surface, loss curve and render update live"/>
+  <img width="100%" src="media/app.gif" alt="The app training Neural Fourier Filter Banks on 11 photos of a figure: the 3D surface, loss curve and render update live"/>
 </p>
 
 ## Install
@@ -48,6 +48,10 @@ python code/app/main.py
 |:---:|:---:|:---:|
 | <img width="240" src="media/nffb/skull.gif"/> | <img width="240" src="media/stylemodnffb/skull.gif"/> | <img width="240" src="media/transferred_appearance/skull-rabbit.gif"/> |
 
+The same view of a figure, rendered (top) and as a surface (bottom), after 900 training steps on 9 photos. The photo on the left was kept
+out of training. "NFFB before" is the original NFFB with the app's earlier settings, and "NFFB now" is the wavelet version the app uses now:
+<p align="center"><img width="100%" src="media/scan0-comparison.png" alt="A held-back photo next to NFFB before and now, style modulation, hash grid and positional encoding"/></p>
+
 More results are in [media](media).
 
 ## Command line
@@ -67,9 +71,12 @@ python evaluation/eval_disentanglement.py --conf confs/embedder_conf_var/FFB_Sty
 - `code/scripts/run_training_failsafe` (`.sh` or `.ps1`) restarts training after a crash.
 - `pytest code/tests` runs the tests.
 
-Three `model` and `train` settings are off in the thesis configs, so that their results stay reproducible: `model.hash_interpolation`
-blends between hash grid cells, `model.nffb_corrected` is an experimental NFFB change, and `train.surface_points_weight` pulls the
-surface onto the points measured by Add photos.
+Some `model` and `train` settings are off in the thesis configs, so that their results stay reproducible. The app turns them on:
+- `model.nffb_wavelets`: NFFB and its style-modulated version work as a wavelet decomposition.
+- `model.hash_interpolation`: blends between hash grid cells.
+- `model.encode_points_for_colour`: gives the colour network its own point encoding.
+- `train.surface_points_weight`: pulls the surface onto the points measured by Add photos.
+- `train.grid_lr_factor` and `train.schedule_steps`: train the grids faster, and fit the learning schedule to the run length.
 
 ## References
 - Yariv et al., [Multiview Neural Surface Reconstruction by Disentangling Geometry and Appearance](https://arxiv.org/abs/2003.09852), NeurIPS 2020
